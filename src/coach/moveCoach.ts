@@ -1,0 +1,255 @@
+import { Chess } from 'chess.js';
+import { getPositionNote, getPracticalRecommendation, getMovesForPosition, isBookMove } from '../data/openingDatabase';
+import type {
+  EloBucket,
+  EngineAnalysis,
+  EngineLine,
+  MoveFeedback,
+  TheoreticalRecommendation,
+} from '../types/chess';
+import {
+  PIECE_NAMES_ACC_DE,
+  PIECE_NAMES_DE,
+  PIECE_NAMES_GEN_DE,
+  analyzeMoveOnBoard,
+  describeMoveIdea,
+  formatFigurineSan,
+} from './boardAnalyzer';
+import { CLASSIFICATION_META, classifyMove, formatEvalLabel } from './moveClassifier';
+
+export interface BuildMoveFeedbackParams {
+  fenBefore: string;
+  fenAfter: string;
+  moveSan: string;
+  moveUci: string;
+  ply: number;
+  opponentElo: EloBucket;
+  engineBefore: EngineAnalysis;
+  evalAfterCpWhite: number;
+  evalAfterMateWhite: number | null;
+  refutationLine: EngineLine | null;
+  prevMoveWasError?: boolean;
+  previousMoverSquares?: string[];
+}
+
+export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback {
+  const before = new Chess(params.fenBefore);
+  const mover = before.turn();
+  const enemy = mover === 'w' ? 'b' : 'w';
+  const sign = mover === 'w' ? 1 : -1;
+
+  const linesBefore = params.engineBefore.lines;
+  const bestLine = linesBefore[0] ?? null;
+  const secondLine = linesBefore[1] ?? null;
+
+  const cpBeforeWhite = bestLine ? bestLine.cp : params.evalAfterCpWhite;
+  const mateBeforeWhite = bestLine ? bestLine.mate : null;
+
+  const cpBeforeForMover = sign * cpBeforeWhite;
+  const mateBeforeForMover = mateBeforeWhite !== null ? sign * mateBeforeWhite : null;
+  const cpAfterForMover = sign * params.evalAfterCpWhite;
+  const mateAfterForMover = params.evalAfterMateWhite !== null ? sign * params.evalAfterMateWhite : null;
+
+  const secondBestCpForMover = secondLine ? sign * secondLine.cp : undefined;
+  const secondBestMateForMover = secondLine && secondLine.mate !== null ? sign * secondLine.mate : null;
+
+  const isEngineBest = bestLine ? bestLine.san === params.moveSan || bestLine.uci === params.moveUci : false;
+  const isKnownBook = isBookMove(params.fenBefore, params.moveSan, params.ply);
+
+  // Board-level deterministic insights
+  const insights = analyzeMoveOnBoard(
+    params.fenBefore,
+    params.moveSan,
+    params.ply,
+    params.previousMoverSquares ?? []
+  );
+
+  // Practical recommendation from Elo-specific Chess.com DB
+  const practicalRec = getPracticalRecommendation(params.fenBefore, params.opponentElo, linesBefore);
+
+  // Book stats for the played move itself (for Tricky detection)
+  const bookBefore = getMovesForPosition(params.fenBefore, params.opponentElo);
+  const playedStat = bookBefore.moves.find((m) => m.san === params.moveSan);
+
+  const createsDirectThreat = Boolean(
+    insights &&
+      (insights.forkedTargets.length >= 2 ||
+        insights.isAttackingWeakF ||
+        (insights.isCheck && insights.isEarlyQueen))
+  );
+
+  const { classification, epBefore, epAfter, epLoss } = classifyMove({
+    cpBeforeForMover,
+    mateBeforeForMover,
+    cpAfterForMover,
+    mateAfterForMover,
+    secondBestCpForMover,
+    secondBestMateForMover,
+    isEngineBest,
+    isKnownBookMove: isKnownBook,
+    ply: params.ply,
+    playerElo: params.opponentElo,
+    isSacrifice: insights?.isMaterialSacrifice ?? false,
+    prevMoveWasError: params.prevMoveWasError ?? false,
+    practicalWinRateAtElo: playedStat?.moverWinRate,
+    practicalGamesAtElo: playedStat?.games,
+    createsDirectThreat,
+  });
+
+  // Theoretical recommendation (Stockfish #1)
+  let theoreticalRec: TheoreticalRecommendation | null = null;
+  if (bestLine) {
+    const evalLabel = formatEvalLabel(bestLine.cp, bestLine.mate);
+    theoreticalRec = {
+      san: bestLine.san,
+      uci: bestLine.uci,
+      from: bestLine.from,
+      to: bestLine.to,
+      cp: bestLine.cp,
+      mate: bestLine.mate,
+      evalLabel,
+      reason: describeMoveIdea(params.fenBefore, bestLine.san, params.ply),
+      pvSan: bestLine.pvSan.slice(0, 4),
+    };
+  }
+
+  // Expected opponent replies in the NEW position
+  const bookAfter = getMovesForPosition(params.fenAfter, params.opponentElo);
+  const opponentExpectedReplies = bookAfter.moves.slice(0, 3);
+
+  const openingNote = getPositionNote(params.fenBefore);
+  const meta = CLASSIFICATION_META[classification];
+  const tacticalNotes: string[] = [];
+
+  // Build crisp, understandable German "Warum" explanation
+  const playedFig = formatFigurineSan(params.moveSan, mover);
+  let whyText = '';
+
+  if (insights?.isCheckmate) {
+    whyText = `Schachmatt mit ${playedFig}! Du gewinnst die Partie sofort.`;
+  } else if (classification === 'brilliant') {
+    whyText = `Starke Idee! Mit ${playedFig} opferst du Material, aber die Berechnung zeigt klaren Gegenwert und starken Angriff.`;
+  } else if (classification === 'great') {
+    whyText = `Genau gefunden! ${playedFig} war der einzige Zug, der deinen Vorteil festhält bzw. die Stellung rettet.`;
+  } else if (classification === 'book') {
+    if (insights?.isEarlyQueen) {
+      whyText = `Häufiger Praxiszug (${playedFig}), aber ungewöhnlich: Die Dame rückt sehr früh aus — achte darauf, dass dein Gegner sie nicht mit Tempo vertreibt.`;
+    } else if (openingNote) {
+      whyText = `Bekannter Eröffnungszug (${playedFig}): ${openingNote}`;
+    } else if (insights?.isCastleKing || insights?.isCastleQueen) {
+      whyText = `Solider Theoriezug (${playedFig}): Dein König steht jetzt sicher und der Turm kommt ins Spiel.`;
+    } else if (insights?.isDevelopment) {
+      whyText = `Guter Theoriezug (${playedFig}): Entwickelt ${PIECE_NAMES_ACC_DE[insights.piece]} aktiv und folgt den Eröffnungsprinzipien.`;
+    } else {
+      whyText = `Bekannter Theoriezug (${playedFig}), der in dieser Stellung oft gespielt wird.`;
+    }
+  } else if (classification === 'tricky') {
+    const winTxt = playedStat ? ` (gewinnt ${Math.round(playedStat.moverWinRate)}% auf ${params.opponentElo} Elo)` : '';
+    whyText = `Praktisch unangenehm! ${playedFig} ist laut Engine nicht perfekt${winTxt}, stellt Gegner auf deinem Level aber vor echte Probleme.`;
+    if (params.refutationLine) {
+      tacticalNotes.push(
+        `Achtung gegen stärkere Gegner: Mit ${formatFigurineSan(params.refutationLine.san, enemy)} lässt sich die Idee sauber abwehren.`
+      );
+    }
+  } else if (classification === 'best' || classification === 'excellent' || classification === 'good') {
+    if (insights?.forkedTargets.length && insights.forkedTargets.length >= 2) {
+      const names = insights.forkedTargets.slice(0, 2).map((t) => PIECE_NAMES_DE[t.piece]).join(' und ');
+      whyText = `${meta.label}! Mit ${playedFig} greifst du gleichzeitig ${names} an (Gabel).`;
+    } else if (insights?.isCastleKing || insights?.isCastleQueen) {
+      whyText = `${meta.label}! Die Rochade bringt deinen König aus dem Zentrum in Sicherheit und verbindet die Türme.`;
+    } else if (insights?.captured && insights.captured !== 'p') {
+      whyText = `${meta.label}! Du gewinnst ${PIECE_NAMES_ACC_DE[insights.captured]} auf ${insights.to}.`;
+    } else if (insights?.isDevelopment && insights.isCenterControl) {
+      whyText = `${meta.label}! Dein ${PIECE_NAMES_DE[insights.piece]} entwickelt sich direkt ins Zentrum.`;
+    } else if (insights?.isDevelopment) {
+      whyText = `${meta.label}! Saubere Entwicklung ${PIECE_NAMES_GEN_DE[insights.piece]} auf ${insights.to}.`;
+    } else if (insights?.isCenterControl) {
+      whyText = `${meta.label}! ${playedFig} sichert dir wichtige Kontrolle im Zentrum.`;
+    } else {
+      whyText = `${meta.label}! ${playedFig} ist ein solider Zug und hält deine Stellung gut zusammen.`;
+    }
+  } else if (classification === 'miss') {
+    const bestFig = bestLine ? formatFigurineSan(bestLine.san, mover) : '';
+    whyText = `Chance verpasst! Dein Gegner hatte zuvor einen Fehler gemacht — mit ${bestFig} hättest du dir einen klaren Vorteil sichern können.`;
+    if (bestLine) {
+      tacticalNotes.push(`Verpasste Idee: ${describeMoveIdea(params.fenBefore, bestLine.san, params.ply)}`);
+    }
+  } else {
+    // inaccuracy, mistake, blunder
+    const allowedMate =
+      params.evalAfterMateWhite !== null && sign * params.evalAfterMateWhite < 0
+        ? Math.abs(params.evalAfterMateWhite)
+        : null;
+
+    if (allowedMate !== null) {
+      whyText = `${meta.label}! Nach ${playedFig} droht ein erzwungenes Matt in ${allowedMate} ${allowedMate === 1 ? 'Zug' : 'Zügen'}.`;
+    } else if (insights?.hangingMovedPiece) {
+      const h = insights.hangingMovedPiece;
+      const poss = h.piece === 'q' ? 'deine' : 'dein';
+      const reason = h.isUndefended ? 'steht dort ungedeckt' : 'kann günstig geschlagen werden';
+      whyText = `${meta.label}! ${poss === 'deine' ? 'Deine' : 'Dein'} ${PIECE_NAMES_DE[h.piece]} auf ${h.square} ${reason}.`;
+    } else if (insights && insights.hangingOwnPieces.length > 0 && classification !== 'inaccuracy') {
+      const h = insights.hangingOwnPieces[0];
+      const poss = h.piece === 'q' ? 'deine' : 'dein';
+      whyText = `${meta.label}! Nach ${playedFig} bleibt ${poss} ${PIECE_NAMES_DE[h.piece]} auf ${h.square} angreifbar.`;
+    } else if (insights?.isEarlyQueen) {
+      whyText = `${meta.label}! Die Dame zieht schon sehr früh — der Gegner kann sie leicht mit Tempo angreifen und dabei Figuren entwickeln.`;
+    } else if (insights?.isKnightOnRim) {
+      whyText = `${meta.label}! „Ein Springer am Rand bringt Kummer und Schand“ — im Zentrum wirkt er deutlich stärker.`;
+    } else if (insights?.isMovingSamePieceAgain && params.ply <= 8) {
+      whyText = `${meta.label}! Du ziehst dieselbe Figur in der Eröffnung erneut, statt neue Figuren ins Spiel zu bringen.`;
+    } else if (params.refutationLine) {
+      whyText = `${meta.label}! ${playedFig} schwächt deine Stellung — nach ${formatFigurineSan(params.refutationLine.san, enemy)} übernimmt dein Gegner die Initiative.`;
+    } else {
+      whyText = `${meta.label}! ${playedFig} verliert unnötig Vorteil gegenüber einfacheren Entwicklungszügen.`;
+    }
+
+    if (params.refutationLine) {
+      const refFig = formatFigurineSan(params.refutationLine.san, enemy);
+      tacticalNotes.push(`Typische Strafe: ${refFig} (${describeMoveIdea(params.fenAfter, params.refutationLine.san, params.ply + 1)})`);
+    }
+  }
+
+  // Additional practical & theoretical alignment hints
+  const userPlayedBestPractical = practicalRec ? practicalRec.san === params.moveSan : false;
+  const userPlayedBestTheoretical = bestLine ? bestLine.san === params.moveSan : false;
+
+  if (insights?.isKnightOnRim && !whyText.includes('Rand')) {
+    tacticalNotes.push('Tipp: Springer gehören möglichst nach c3/f3 bzw. c6/f6.');
+  }
+  if (insights?.isEarlyQueen && !whyText.includes('Dame')) {
+    tacticalNotes.push('Tipp: Entwickle meist erst Leichtfiguren (Springer/Läufer), bevor die Dame ausrückt.');
+  }
+
+  const isPracticalBetterThanEngine = Boolean(
+    practicalRec &&
+      theoreticalRec &&
+      practicalRec.san !== theoreticalRec.san &&
+      practicalRec.moverWinRate >= 52 &&
+      (practicalRec.diffFromEngineCp === undefined || practicalRec.diffFromEngineCp >= -85)
+  );
+
+  const retryRecommended =
+    classification === 'blunder' || classification === 'mistake' || classification === 'miss';
+
+  return {
+    classification,
+    epLoss,
+    epBefore,
+    epAfter,
+    evalBeforeCp: cpBeforeWhite,
+    evalAfterCp: params.evalAfterCpWhite,
+    evalBeforeMate: mateBeforeWhite,
+    evalAfterMate: params.evalAfterMateWhite,
+    whyText,
+    tacticalNotes,
+    practicalRec,
+    theoreticalRec,
+    opponentExpectedReplies,
+    isPracticalBetterThanEngine,
+    userPlayedBestPractical,
+    userPlayedBestTheoretical,
+    retryRecommended,
+    openingNote,
+  };
+}

@@ -1,0 +1,35 @@
+{
+  "name": "low-elo-chess",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "copy:stockfish": "node scripts/copy-stockfish.mjs",
+    "harvest:chesscom": "node scripts/harvest-chesscom.mjs",
+    "postinstall": "node scripts/copy-stockfish.mjs",
+    "predev": "npm run copy:stockfish",
+    "dev": "vite",
+    "prebuild": "npm run copy:stockfish",
+    "build": "tsc -b && vite build",
+    "lint": "oxlint",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "chess.js": "^1.4.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "stockfish": "^19.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "jsdom": "^31.3.0",
+    "oxlint": "^1.98.0",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
+  }
+}
