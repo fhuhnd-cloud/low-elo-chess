@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type PieceSymbol } from 'chess.js';
-import { formatFigurineSan } from './coach/boardAnalyzer';
+import { formatFigurineSan, getBoardMaterialSummary } from './coach/boardAnalyzer';
 import { buildMoveFeedback } from './coach/moveCoach';
 import { computeGameAccuracy, formatEvalLabel } from './coach/moveClassifier';
 import { BotAvatar } from './components/BotAvatar';
@@ -9,6 +9,7 @@ import { CoachPanel } from './components/CoachPanel';
 import { EvalBar } from './components/EvalBar';
 import { ExplorerView } from './components/ExplorerView';
 import { ImportView } from './components/ImportView';
+import { MaterialBar } from './components/MaterialBar';
 import { MyGamesView } from './components/MyGamesView';
 import { OpeningsView } from './components/OpeningsView';
 import { SettingsDialog } from './components/SettingsDialog';
@@ -61,6 +62,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   showArrows: true,
   soundEnabled: true,
   autoCoach: true,
+  evaluateOpponentMoves: true,
   analysisDepth: 10,
   dataSourceMode: 'weighted_mix',
   personalWeightBoost: 3,
@@ -95,6 +97,7 @@ export function App() {
   );
   const [activeOpeningId, setActiveOpeningId] = useState<string>('');
   const [activeReplay, setActiveReplay] = useState<ActiveReplaySession | null>(null);
+  const [coachFocus, setCoachFocus] = useState<'user' | 'opponent'>('user');
 
   // Game & analysis state
   const [startFen, setStartFen] = useState<string>(START_FEN);
@@ -233,9 +236,21 @@ export function App() {
     return detected ? `${detected.eco} · ${detected.name}` : null;
   }, [activeReplay, history, viewPly]);
 
+  const boardMaterial = useMemo(() => getBoardMaterialSummary(currentFen), [currentFen]);
+
+  const opponentDisplayName = activeReplay ? activeReplay.game.opponentName : activeBot.name;
+
   const accuracy = useMemo(() => {
     const losses = history
       .filter((h) => h.isUserMove && h.feedback)
+      .map((h) => h.feedback!.epLoss);
+    if (losses.length === 0) return null;
+    return computeGameAccuracy(losses);
+  }, [history]);
+
+  const opponentAccuracy = useMemo(() => {
+    const losses = history
+      .filter((h) => !h.isUserMove && h.feedback)
       .map((h) => h.feedback!.epLoss);
     if (losses.length === 0) return null;
     return computeGameAccuracy(losses);
@@ -255,7 +270,18 @@ export function App() {
     if (hintArrow) {
       out.push(hintArrow);
     }
-    if (activeFeedback && activeEntry?.isUserMove && settings.showArrows) {
+    const hasPrevUserFeedback =
+      activeEntry && !activeEntry.isUserMove
+        ? history.slice(0, Math.max(0, viewPly - 1)).some((h) => h.isUserMove && h.feedback)
+        : false;
+    const showArrowsForActive = Boolean(
+      activeFeedback &&
+        settings.showArrows &&
+        activeEntry &&
+        (activeEntry.isUserMove ||
+          (settings.evaluateOpponentMoves && (coachFocus === 'opponent' || !hasPrevUserFeedback)))
+    );
+    if (showArrowsForActive && activeFeedback) {
       if (activeFeedback.practicalRec && !activeFeedback.userPlayedBestPractical) {
         out.push({
           from: activeFeedback.practicalRec.from,
@@ -276,7 +302,17 @@ export function App() {
       }
     }
     return out;
-  }, [hoverArrow, hintArrow, activeFeedback, activeEntry, settings.showArrows]);
+  }, [
+    hoverArrow,
+    hintArrow,
+    activeFeedback,
+    activeEntry,
+    history,
+    viewPly,
+    coachFocus,
+    settings.showArrows,
+    settings.evaluateOpponentMoves,
+  ]);
 
   const evalDisplay = useMemo(() => {
     if (activeEntry) {
@@ -287,7 +323,9 @@ export function App() {
 
   const lastMoveHighlight = activeEntry ? { from: activeEntry.from, to: activeEntry.to } : null;
   const lastMoveBadge =
-    activeEntry && activeEntry.isUserMove && activeEntry.classification
+    activeEntry &&
+    activeEntry.classification &&
+    (activeEntry.isUserMove || settings.evaluateOpponentMoves)
       ? { square: activeEntry.to, classification: activeEntry.classification }
       : null;
 
@@ -366,11 +404,66 @@ export function App() {
       }
 
       const fenAfter = nextChess.fen();
-      const quickEval = await engineRef.current.evaluateAfterMove(
-        fenAfter,
-        Math.min(9, settings.analysisDepth)
-      );
-      if (sessionIdRef.current !== session) return;
+      const moverName = replay ? replay.game.opponentName : getBotProfile(targetElo).name;
+      let evalCpWhite = 0;
+      let evalMateWhite: number | null = null;
+      let oppFeedback: MoveFeedback | undefined;
+
+      if (settings.evaluateOpponentMoves) {
+        const engineBefore = await engineRef.current.analyzePosition(fen, {
+          depth: Math.min(9, settings.analysisDepth),
+          multiPv: 3,
+        });
+        if (sessionIdRef.current !== session) return;
+
+        const afterResult = await engineRef.current.evaluateAfterMove(
+          fenAfter,
+          Math.max(8, Math.min(9, settings.analysisDepth))
+        );
+        if (sessionIdRef.current !== session) return;
+
+        const moveUci = `${mv.from}${mv.to}${mv.promotion ?? ''}`;
+        const matchingTop = engineBefore.lines.find((l) => l.uci === moveUci || l.san === mv.san);
+        evalCpWhite = matchingTop ? matchingTop.cp : afterResult.cpWhite;
+        evalMateWhite = matchingTop ? matchingTop.mate : afterResult.mateWhite;
+
+        const prevEntry = baseHistory[baseHistory.length - 1];
+        const prevMoveWasError = Boolean(
+          prevEntry &&
+            prevEntry.isUserMove &&
+            baseHistory.length >= 2 &&
+            (mv.color === 'w'
+              ? prevEntry.evalCp - baseHistory[baseHistory.length - 2].evalCp >= 180
+              : baseHistory[baseHistory.length - 2].evalCp - prevEntry.evalCp >= 180)
+        );
+        const previousMoverSquares = baseHistory.filter((h) => h.color === mv.color).map((h) => h.to);
+
+        oppFeedback = buildMoveFeedback({
+          fenBefore: fen,
+          fenAfter,
+          moveSan: mv.san,
+          moveUci,
+          ply: baseHistory.length + 1,
+          opponentElo: targetElo,
+          engineBefore,
+          evalAfterCpWhite: evalCpWhite,
+          evalAfterMateWhite: evalMateWhite,
+          refutationLine: afterResult.bestLine,
+          prevMoveWasError,
+          previousMoverSquares,
+          dbOptions,
+          isOpponentMove: true,
+          moverName,
+        });
+      } else {
+        const quickEval = await engineRef.current.evaluateAfterMove(
+          fenAfter,
+          Math.min(9, settings.analysisDepth)
+        );
+        if (sessionIdRef.current !== session) return;
+        evalCpWhite = quickEval.cpWhite;
+        evalMateWhite = quickEval.mateWhite;
+      }
 
       if (nextChess.isGameOver()) playMoveSound('gameover', settings.soundEnabled);
       else if (nextChess.isCheck()) playMoveSound('check', settings.soundEnabled);
@@ -390,15 +483,20 @@ export function App() {
         fenAfter,
         isUserMove: false,
         botDecision: decision,
-        evalCp: quickEval.cpWhite,
-        evalMate: quickEval.mateWhite,
+        classification: oppFeedback?.classification,
+        feedback: oppFeedback,
+        evalCp: evalCpWhite,
+        evalMate: evalMateWhite,
       };
 
       const nextHist = [...baseHistory, newEntry];
       setHistory(nextHist);
       setViewPly(nextHist.length);
+      setCoachFocus(nextHist.some((h) => h.isUserMove && h.feedback) ? 'user' : 'opponent');
       setIsBotThinking(false);
-      setAnnouncement(`Gegner spielt ${mv.san}.`);
+      setAnnouncement(
+        oppFeedback ? `${moverName} spielt ${mv.san}: ${oppFeedback.whyText}` : `Gegner spielt ${mv.san}.`
+      );
 
       if (nextChess.isGameOver() && !sessionRecordedRef.current) {
         sessionRecordedRef.current = true;
@@ -410,7 +508,14 @@ export function App() {
         );
       }
     },
-    [settings.botReplyMode, settings.analysisDepth, settings.soundEnabled, dbOptions, activeOpeningId]
+    [
+      settings.botReplyMode,
+      settings.analysisDepth,
+      settings.soundEnabled,
+      settings.evaluateOpponentMoves,
+      dbOptions,
+      activeOpeningId,
+    ]
   );
 
   // Start a fresh training game (from scratch, opening preset, or custom FEN)
@@ -700,6 +805,7 @@ export function App() {
 
       const finalHist = [...baseHistory, finalizedEntry];
       setHistory(finalHist);
+      setCoachFocus('user');
       setIsAnalyzing(false);
 
       playFeedbackChime(feedback.classification, settings.soundEnabled);
@@ -739,6 +845,119 @@ export function App() {
     ]
   );
 
+  // Evaluate any ply on demand (e.g. Replay view mode or move played while toggle was OFF)
+  const handleEvaluateEntryAtPly = useCallback(
+    async (ply: number) => {
+      const hist = historyRef.current;
+      const idx = ply - 1;
+      const entry = hist[idx];
+      if (!entry || isAnalyzing || isBotThinking) return;
+
+      const session = sessionIdRef.current;
+      setIsAnalyzing(true);
+      setCoachFocus(entry.isUserMove ? 'user' : 'opponent');
+
+      const engineBefore = await engineRef.current.analyzePosition(entry.fenBefore, {
+        depth: Math.min(entry.isUserMove ? settings.analysisDepth : 9, settings.analysisDepth),
+        multiPv: 3,
+      });
+      if (sessionIdRef.current !== session) {
+        setIsAnalyzing(false);
+        return;
+      }
+
+      const afterResult = await engineRef.current.evaluateAfterMove(
+        entry.fenAfter,
+        Math.max(8, Math.min(entry.isUserMove ? settings.analysisDepth - 1 : 9, settings.analysisDepth))
+      );
+      if (sessionIdRef.current !== session) {
+        setIsAnalyzing(false);
+        return;
+      }
+
+      const matchingTop = engineBefore.lines.find((l) => l.uci === entry.uci || l.san === entry.san);
+      const evalAfterCpWhite = matchingTop ? matchingTop.cp : afterResult.cpWhite;
+      const evalAfterMateWhite = matchingTop ? matchingTop.mate : afterResult.mateWhite;
+
+      const prevEntry = idx > 0 ? hist[idx - 1] : undefined;
+      const prevMoveWasError = Boolean(
+        prevEntry &&
+          idx >= 2 &&
+          (entry.color === 'w'
+            ? prevEntry.evalCp - hist[idx - 2].evalCp >= 180
+            : hist[idx - 2].evalCp - prevEntry.evalCp >= 180)
+      );
+      const previousMoverSquares = hist
+        .slice(0, idx)
+        .filter((h) => h.color === entry.color)
+        .map((h) => h.to);
+
+      const feedback = buildMoveFeedback({
+        fenBefore: entry.fenBefore,
+        fenAfter: entry.fenAfter,
+        moveSan: entry.san,
+        moveUci: entry.uci,
+        ply: entry.ply,
+        opponentElo: botElo,
+        engineBefore,
+        evalAfterCpWhite,
+        evalAfterMateWhite,
+        refutationLine: afterResult.bestLine,
+        prevMoveWasError,
+        previousMoverSquares,
+        dbOptions,
+        isOpponentMove: !entry.isUserMove,
+        moverName: entry.isUserMove ? undefined : opponentDisplayName,
+      });
+
+      setHistory((prev) =>
+        prev.map((item, i) =>
+          i === idx
+            ? {
+                ...item,
+                classification: feedback.classification,
+                feedback,
+                evalCp: evalAfterCpWhite,
+                evalMate: evalAfterMateWhite,
+              }
+            : item
+        )
+      );
+      setIsAnalyzing(false);
+      setAnnouncement(`${entry.san}: ${feedback.whyText}`);
+    },
+    [isAnalyzing, isBotThinking, settings.analysisDepth, botElo, dbOptions, opponentDisplayName]
+  );
+
+  const handleToggleEvaluateOpponent = useCallback(
+    (enabled: boolean) => {
+      setSettings((s) => ({ ...s, evaluateOpponentMoves: enabled }));
+      if (!enabled) {
+        setCoachFocus('user');
+        return;
+      }
+      const cur = historyRef.current[viewPly - 1];
+      if (cur && !cur.isUserMove && !cur.feedback && !isAnalyzing && !isBotThinking) {
+        void handleEvaluateEntryAtPly(viewPly);
+      }
+    },
+    [viewPly, isAnalyzing, isBotThinking, handleEvaluateEntryAtPly]
+  );
+
+  const handleJumpToPly = useCallback(
+    (rawPly: number) => {
+      const clamped = Math.max(0, Math.min(historyRef.current.length, rawPly));
+      setViewPly(clamped);
+      setHintArrow(null);
+      if (clamped > 0 && !historyRef.current[clamped - 1].isUserMove && settings.evaluateOpponentMoves) {
+        setCoachFocus('opponent');
+      } else {
+        setCoachFocus('user');
+      }
+    },
+    [settings.evaluateOpponentMoves]
+  );
+
   // Ask the bot to replay a DIFFERENT common opponent reply against the user's last move!
   const handleTryAlternativeReply = useCallback(() => {
     const hist = historyRef.current;
@@ -770,6 +989,7 @@ export function App() {
     setIsBotThinking(false);
     setHintArrow(null);
     setHoverArrow(null);
+    setCoachFocus('user');
 
     setHistory((prev) => {
       if (prev.length === 0) return prev;
@@ -835,23 +1055,23 @@ export function App() {
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setViewPly((p) => Math.max(0, p - 1));
+        handleJumpToPly(viewPly - 1);
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        setViewPly((p) => Math.min(historyRef.current.length, p + 1));
+        handleJumpToPly(viewPly + 1);
       } else if (e.key === 'Home') {
         e.preventDefault();
-        setViewPly(0);
+        handleJumpToPly(0);
       } else if (e.key === 'End') {
         e.preventDefault();
-        setViewPly(historyRef.current.length);
+        handleJumpToPly(historyRef.current.length);
       } else if (e.key.toLowerCase() === 'f') {
         setOrientation((o) => (o === 'w' ? 'b' : 'w'));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [settingsOpen, activeView]);
+  }, [settingsOpen, activeView, viewPly, handleJumpToPly]);
 
   const userBarLabel = userProfile?.username ?? 'Umberto1896';
   const isBoardInteractive =
@@ -932,11 +1152,18 @@ export function App() {
                   : ''}
               </span>
             </div>
-            {isBotBar && !activeReplay && (
-              <p className="player-tagline">
-                {activeBot.title} · {getCalibratedBotParams(botElo, settings.timeControl).riskProfileLabel}
-              </p>
-            )}
+            <div className="player-sub-row">
+              <MaterialBar
+                side={sideShown}
+                capturedColor={sideShown === 'w' ? 'b' : 'w'}
+                info={boardMaterial[sideShown]}
+              />
+              {isBotBar && !activeReplay && (
+                <p className="player-tagline">
+                  {activeBot.title} · {getCalibratedBotParams(botElo, settings.timeControl).riskProfileLabel}
+                </p>
+              )}
+            </div>
           </div>
         </div>
         {isTurnNow && activeReplay?.mode !== 'view' && (
@@ -1230,13 +1457,13 @@ export function App() {
 
               {/* Board + Eval Bar + Player Bars */}
               <div className="board-cluster">
+                <div className="board-cluster__top-bar">{renderPlayerBar(true)}</div>
                 <EvalBar
                   cpWhite={evalDisplay.cp}
                   mateWhite={evalDisplay.mate}
                   orientation={orientation}
                 />
-                <div className="board-column">
-                  {renderPlayerBar(true)}
+                <div className="board-cluster__board">
                   <ChessBoard
                     fen={currentFen}
                     orientation={orientation}
@@ -1248,8 +1475,8 @@ export function App() {
                     showArrows={settings.showArrows}
                     onMove={handleUserMove}
                   />
-                  {renderPlayerBar(false)}
                 </div>
+                <div className="board-cluster__bottom-bar">{renderPlayerBar(false)}</div>
               </div>
 
               <p className="visually-hidden">
@@ -1261,9 +1488,13 @@ export function App() {
               history={history}
               viewPly={viewPly}
               activeBot={activeBot}
+              opponentName={opponentDisplayName}
               playerColor={playerColor}
               currentOpeningName={currentOpeningName}
               accuracy={accuracy}
+              opponentAccuracy={opponentAccuracy}
+              evaluateOpponentMoves={settings.evaluateOpponentMoves}
+              coachFocus={coachFocus}
               isAnalyzing={isAnalyzing}
               isBotThinking={isBotThinking}
               engineStatus={engineStatus}
@@ -1275,10 +1506,12 @@ export function App() {
               autoCoach={settings.autoCoach}
               canTryAlternativeReply={canTryAlternativeReply}
               onTryAlternativeReply={handleTryAlternativeReply}
-              onJumpToPly={(ply) => {
-                setViewPly(ply);
-                setHintArrow(null);
+              onChangeCoachFocus={setCoachFocus}
+              onToggleEvaluateOpponent={handleToggleEvaluateOpponent}
+              onEvaluateActiveMove={() => {
+                if (viewPly > 0) void handleEvaluateEntryAtPly(viewPly);
               }}
+              onJumpToPly={handleJumpToPly}
               onRetryMove={handleRetryOrUndo}
               onUndoPair={handleRetryOrUndo}
               onFlipBoard={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}

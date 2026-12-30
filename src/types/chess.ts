@@ -287,10 +287,24 @@ export interface AppSettings {
   showArrows: boolean;
   soundEnabled: boolean;
   autoCoach: boolean;
+  evaluateOpponentMoves: boolean;
   analysisDepth: 10 | 13;
   dataSourceMode: DataSourceMode;
   personalWeightBoost: 2 | 3 | 5;
   timeControl: TimeControlFilter;
+}
+
+export type NonKingPiece = 'p' | 'n' | 'b' | 'r' | 'q';
+
+export interface SideMaterialInfo {
+  points: number;
+  advantage: number;
+  capturedPieces: NonKingPiece[];
+}
+
+export interface BoardMaterialSummary {
+  w: SideMaterialInfo;
+  b: SideMaterialInfo;
 }
 
 export interface ChessComBookBundle {

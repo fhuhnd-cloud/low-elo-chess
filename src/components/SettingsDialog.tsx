@@ -187,6 +187,16 @@ export function SettingsDialog({ open, settings, onUpdate, onClose }: SettingsDi
             />
             <span>Automatische Coach-Erklärungen nach jedem Zug</span>
           </label>
+
+          <label className="toggle-row" htmlFor="toggle-eval-opponent">
+            <input
+              id="toggle-eval-opponent"
+              type="checkbox"
+              checked={settings.evaluateOpponentMoves}
+              onChange={(e) => onUpdate({ ...settings, evaluateOpponentMoves: e.target.checked })}
+            />
+            <span>Auch Gegnerzüge bewerten (Einstufung & Coach-Erklärung)</span>
+          </label>
         </fieldset>
       </div>
 

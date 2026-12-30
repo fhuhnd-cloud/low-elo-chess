@@ -1,4 +1,5 @@
 import { Chess, type Color, type PieceSymbol, type Square } from 'chess.js';
+import type { BoardMaterialSummary, NonKingPiece } from '../types/chess';
 
 export const PIECE_VALUES: Record<PieceSymbol, number> = {
   p: 1,
@@ -191,6 +192,69 @@ export function getMaterialBalanceForColor(chess: Chess, color: Color): number {
     }
   }
   return own - opp;
+}
+
+const NON_KING_ORDER: NonKingPiece[] = ['p', 'n', 'b', 'r', 'q'];
+const INITIAL_COUNTS: Record<NonKingPiece, number> = {
+  p: 8,
+  n: 2,
+  b: 2,
+  r: 2,
+  q: 1,
+};
+
+export function getBoardMaterialSummary(fen: string): BoardMaterialSummary {
+  const chess = new Chess(fen);
+  const counts: Record<Color, Record<NonKingPiece, number>> = {
+    w: { p: 0, n: 0, b: 0, r: 0, q: 0 },
+    b: { p: 0, n: 0, b: 0, r: 0, q: 0 },
+  };
+  const points: Record<Color, number> = { w: 0, b: 0 };
+
+  for (const row of chess.board()) {
+    for (const cell of row) {
+      if (!cell || cell.type === 'k') continue;
+      const p = cell.type as NonKingPiece;
+      counts[cell.color][p] += 1;
+      points[cell.color] += PIECE_VALUES[p];
+    }
+  }
+
+  const computeMissingPieces = (owner: Color): NonKingPiece[] => {
+    const c = counts[owner];
+    const extraPromoted =
+      Math.max(0, c.q - INITIAL_COUNTS.q) +
+      Math.max(0, c.r - INITIAL_COUNTS.r) +
+      Math.max(0, c.b - INITIAL_COUNTS.b) +
+      Math.max(0, c.n - INITIAL_COUNTS.n);
+
+    const missing: Record<NonKingPiece, number> = {
+      p: Math.max(0, INITIAL_COUNTS.p - c.p - extraPromoted),
+      n: Math.max(0, INITIAL_COUNTS.n - c.n),
+      b: Math.max(0, INITIAL_COUNTS.b - c.b),
+      r: Math.max(0, INITIAL_COUNTS.r - c.r),
+      q: Math.max(0, INITIAL_COUNTS.q - c.q),
+    };
+
+    const result: NonKingPiece[] = [];
+    for (const p of NON_KING_ORDER) {
+      for (let i = 0; i < missing[p]; i++) result.push(p);
+    }
+    return result;
+  };
+
+  return {
+    w: {
+      points: points.w,
+      advantage: Math.max(0, points.w - points.b),
+      capturedPieces: computeMissingPieces('b'),
+    },
+    b: {
+      points: points.b,
+      advantage: Math.max(0, points.b - points.w),
+      capturedPieces: computeMissingPieces('w'),
+    },
+  };
 }
 
 function inspectThreatOnSquare(chess: Chess, square: Square, piece: PieceSymbol, owner: Color): PieceThreat | null {

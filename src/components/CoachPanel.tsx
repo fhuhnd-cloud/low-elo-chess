@@ -14,9 +14,13 @@ interface CoachPanelProps {
   history: MoveHistoryEntry[];
   viewPly: number;
   activeBot: BotProfile;
+  opponentName: string;
   playerColor: Color;
   currentOpeningName: string | null;
   accuracy: number | null;
+  opponentAccuracy: number | null;
+  evaluateOpponentMoves: boolean;
+  coachFocus: 'user' | 'opponent';
   isAnalyzing: boolean;
   isBotThinking: boolean;
   engineStatus: 'idle' | 'ready' | 'fallback';
@@ -28,6 +32,9 @@ interface CoachPanelProps {
   autoCoach: boolean;
   canTryAlternativeReply: boolean;
   onTryAlternativeReply: () => void;
+  onChangeCoachFocus: (focus: 'user' | 'opponent') => void;
+  onToggleEvaluateOpponent: (enabled: boolean) => void;
+  onEvaluateActiveMove: () => void;
   onJumpToPly: (ply: number) => void;
   onRetryMove: () => void;
   onUndoPair: () => void;
@@ -41,9 +48,13 @@ export function CoachPanel({
   history,
   viewPly,
   activeBot,
+  opponentName,
   playerColor,
   currentOpeningName,
   accuracy,
+  opponentAccuracy,
+  evaluateOpponentMoves,
+  coachFocus,
   isAnalyzing,
   isBotThinking,
   engineStatus,
@@ -55,6 +66,9 @@ export function CoachPanel({
   autoCoach,
   canTryAlternativeReply,
   onTryAlternativeReply,
+  onChangeCoachFocus,
+  onToggleEvaluateOpponent,
+  onEvaluateActiveMove,
   onJumpToPly,
   onRetryMove,
   onUndoPair,
@@ -77,29 +91,57 @@ export function CoachPanel({
     });
   }
 
-  // Keep the player's latest analyzed move visible in the Coach card even after the bot replies
-  const botReplyEntry =
-    activeEntry && !activeEntry.isUserMove && activeEntry.botDecision ? activeEntry : null;
+  // Keep the player's latest analyzed move visible alongside opponent reply when available
+  const botReplyEntry = activeEntry && !activeEntry.isUserMove ? activeEntry : null;
 
-  let coachedEntry: MoveHistoryEntry | null = null;
-  if (activeEntry?.isUserMove) {
-    coachedEntry = activeEntry;
-  } else if (viewPly > 0) {
-    for (let i = viewPly - 1; i >= 0; i--) {
+  let prevUserEntry: MoveHistoryEntry | null = null;
+  if (activeEntry && !activeEntry.isUserMove) {
+    for (let i = viewPly - 2; i >= 0; i--) {
       if (history[i].isUserMove && history[i].feedback) {
-        coachedEntry = history[i];
+        prevUserEntry = history[i];
         break;
       }
     }
   }
 
-  const coachedFeedback: MoveFeedback | null = coachedEntry?.feedback ?? activeFeedback;
+  const showingOpponentCard = Boolean(
+    evaluateOpponentMoves &&
+      activeEntry &&
+      !activeEntry.isUserMove &&
+      (coachFocus === 'opponent' || !prevUserEntry)
+  );
+
+  const coachedEntry: MoveHistoryEntry | null = showingOpponentCard
+    ? activeEntry
+    : activeEntry?.isUserMove
+    ? activeEntry
+    : prevUserEntry;
+
+  const coachedFeedback: MoveFeedback | null = showingOpponentCard
+    ? activeEntry?.feedback ?? null
+    : coachedEntry?.feedback ?? (activeEntry?.isUserMove ? activeFeedback : null);
+
   const activeSideToShow: Color = coachedEntry?.color ?? activeEntry?.color ?? playerColor;
-  const showCoachFeedback = Boolean(coachedFeedback && coachedEntry?.isUserMove);
+  const showUserFeedback = Boolean(!showingOpponentCard && coachedFeedback && coachedEntry?.isUserMove);
+  const showOpponentFeedback = Boolean(showingOpponentCard && coachedFeedback && activeEntry);
+  const showFocusTabs = Boolean(
+    evaluateOpponentMoves && activeEntry && !activeEntry.isUserMove && prevUserEntry && !isAnalyzing && !isBotThinking
+  );
+
+  const isAlertReply = Boolean(
+    botReplyEntry?.classification &&
+      (botReplyEntry.classification === 'blunder' ||
+        botReplyEntry.classification === 'mistake' ||
+        botReplyEntry.classification === 'miss')
+  );
+
+  const hasBothAccuracies = Boolean(
+    evaluateOpponentMoves && accuracy !== null && opponentAccuracy !== null
+  );
 
   return (
     <aside className="coach-panel" aria-label="Coach, Gegner-Datenbank und Zugliste">
-      {/* Top Opening + Accuracy Header */}
+      {/* Top Opening + Opponent Eval Toggle + Accuracy Header */}
       <div className="panel-header">
         <div className="panel-opening-meta">
           <span className="panel-opening-title">
@@ -113,12 +155,49 @@ export function CoachPanel({
               : 'Lade Engine…'}
           </span>
         </div>
-        {accuracy !== null && (
-          <div className="accuracy-chip" title="Deine durchschnittliche Genauigkeit in dieser Partie">
-            <span className="accuracy-chip__val">{Math.round(accuracy)}%</span>
-            <span className="accuracy-chip__lbl">Genauigkeit</span>
-          </div>
-        )}
+
+        <div className="panel-header__right">
+          <button
+            type="button"
+            className={`opp-eval-toggle ${evaluateOpponentMoves ? 'opp-eval-toggle--on' : ''}`}
+            aria-pressed={evaluateOpponentMoves}
+            title="Auch Gegnerzüge mit Stockfish bewerten"
+            onClick={() => onToggleEvaluateOpponent(!evaluateOpponentMoves)}
+          >
+            Gegner: {evaluateOpponentMoves ? 'An' : 'Aus'}
+          </button>
+
+          {accuracy !== null && (
+            <div
+              className={`accuracy-chip ${hasBothAccuracies ? 'accuracy-chip--dual' : ''}`}
+              title={
+                hasBothAccuracies
+                  ? `Genauigkeit — Du: ${Math.round(accuracy)}% · ${opponentName}: ${Math.round(opponentAccuracy!)}%`
+                  : 'Deine durchschnittliche Genauigkeit in dieser Partie'
+              }
+            >
+              {hasBothAccuracies ? (
+                <>
+                  <span className="accuracy-chip__dual-row">
+                    <span className="accuracy-chip__lbl">Du</span>
+                    <span className="accuracy-chip__val">{Math.round(accuracy)}%</span>
+                  </span>
+                  <span className="accuracy-chip__dual-row">
+                    <span className="accuracy-chip__lbl">Geg.</span>
+                    <span className="accuracy-chip__val accuracy-chip__val--opp">
+                      {Math.round(opponentAccuracy!)}%
+                    </span>
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="accuracy-chip__val">{Math.round(accuracy)}%</span>
+                  <span className="accuracy-chip__lbl">Genauigkeit</span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Game Over Banner */}
@@ -133,16 +212,93 @@ export function CoachPanel({
 
       {/* Chess.com-style Coach Review Card */}
       <section className="coach-card" aria-label="Zugbewertung und Coach-Erklärung">
+        {showFocusTabs && prevUserEntry && activeEntry && (
+          <div className="coach-focus-tabs" role="tablist" aria-label="Bewertung umschalten">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!showingOpponentCard}
+              className={`coach-focus-tab ${!showingOpponentCard ? 'coach-focus-tab--active' : ''}`}
+              onClick={() => onChangeCoachFocus('user')}
+            >
+              <span className="coach-focus-tab__text">
+                Dein Zug: {formatFigurineSan(prevUserEntry.san, prevUserEntry.color)}
+              </span>
+              {prevUserEntry.classification && (
+                <ClassificationBadge classification={prevUserEntry.classification} size="inline" />
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={showingOpponentCard}
+              className={`coach-focus-tab ${showingOpponentCard ? 'coach-focus-tab--active' : ''}`}
+              onClick={() => onChangeCoachFocus('opponent')}
+            >
+              <span className="coach-focus-tab__text">
+                {opponentName}: {formatFigurineSan(activeEntry.san, activeEntry.color)}
+              </span>
+              {activeEntry.classification && (
+                <ClassificationBadge classification={activeEntry.classification} size="inline" />
+              )}
+            </button>
+          </div>
+        )}
+
         <div className="coach-card__top">
-          <BotAvatar avatarId="coach" size={44} className="coach-avatar" />
+          <BotAvatar
+            avatarId={showingOpponentCard ? activeBot.avatarId : 'coach'}
+            size={44}
+            className="coach-avatar"
+          />
           <div className="coach-speech">
             {isAnalyzing ? (
-              <p className="coach-status-text">Analysiere deinen Zug mit Stockfish & Datenbank…</p>
+              <p className="coach-status-text">Analysiere den Zug mit Stockfish & Datenbank…</p>
             ) : isBotThinking ? (
               <p className="coach-status-text">
-                {activeBot.name} ({activeBot.elo} Elo) überlegt eine typische Antwort…
+                {opponentName} ({activeBot.elo} Elo) überlegt eine typische Antwort…
               </p>
-            ) : showCoachFeedback && coachedFeedback && coachedEntry ? (
+            ) : showOpponentFeedback && coachedFeedback && activeEntry ? (
+              <>
+                <div className="coach-badge-row">
+                  <ClassificationBadge
+                    classification={coachedFeedback.classification}
+                    size="card"
+                    showLabel
+                  />
+                  <span className="coach-move-tag">
+                    {opponentName} · {Math.ceil(activeEntry.ply / 2)}.
+                    {activeEntry.color === 'b' ? '..' : ''}{' '}
+                    {formatFigurineSan(activeEntry.san, activeEntry.color)}
+                  </span>
+                </div>
+                {autoCoach && <p className="coach-why-text">{coachedFeedback.whyText}</p>}
+                {activeEntry.botDecision && (
+                  <p className="coach-source-note">{activeEntry.botDecision.note}</p>
+                )}
+              </>
+            ) : showingOpponentCard && activeEntry ? (
+              <>
+                <div className="coach-badge-row">
+                  <span className="bot-move-pill">
+                    {opponentName} ({activeBot.elo} Elo) spielte{' '}
+                    <strong>{formatFigurineSan(activeEntry.san, activeEntry.color)}</strong>
+                  </span>
+                </div>
+                {activeEntry.botDecision && (
+                  <p className="coach-why-text">{activeEntry.botDecision.note}</p>
+                )}
+                <div>
+                  <button
+                    type="button"
+                    className="coach-eval-now-btn"
+                    onClick={onEvaluateActiveMove}
+                  >
+                    🔍 Gegnerzug jetzt bewerten
+                  </button>
+                </div>
+              </>
+            ) : showUserFeedback && coachedFeedback && coachedEntry ? (
               <>
                 <div className="coach-badge-row">
                   <ClassificationBadge
@@ -157,15 +313,42 @@ export function CoachPanel({
                 </div>
                 {autoCoach && <p className="coach-why-text">{coachedFeedback.whyText}</p>}
               </>
-            ) : botReplyEntry?.botDecision ? (
+            ) : activeEntry?.isUserMove && !activeEntry.feedback ? (
               <>
                 <div className="coach-badge-row">
                   <span className="bot-move-pill">
-                    {activeBot.name} ({activeBot.elo} Elo) spielte{' '}
+                    Dein Zug:{' '}
+                    <strong>{formatFigurineSan(activeEntry.san, activeEntry.color)}</strong>
+                  </span>
+                </div>
+                <p className="coach-why-text">
+                  Dieser Zug wurde noch nicht mit Stockfish bewertet.
+                </p>
+                <div>
+                  <button
+                    type="button"
+                    className="coach-eval-now-btn"
+                    onClick={onEvaluateActiveMove}
+                  >
+                    🔍 Zug jetzt bewerten
+                  </button>
+                </div>
+              </>
+            ) : botReplyEntry ? (
+              <>
+                <div className="coach-badge-row">
+                  <span className="bot-move-pill">
+                    {opponentName} ({activeBot.elo} Elo) spielte{' '}
                     <strong>{formatFigurineSan(botReplyEntry.san, botReplyEntry.color)}</strong>
                   </span>
                 </div>
-                <p className="coach-why-text">{botReplyEntry.botDecision.note}</p>
+                {botReplyEntry.botDecision ? (
+                  <p className="coach-why-text">{botReplyEntry.botDecision.note}</p>
+                ) : (
+                  <p className="coach-why-text">
+                    Aktiviere oben „Gegner: An“, um auch Gegnerzüge bewerten zu lassen.
+                  </p>
+                )}
               </>
             ) : (
               <>
@@ -173,7 +356,7 @@ export function CoachPanel({
                   <span className="coach-welcome-title">Dein Eröffnungs-Coach</span>
                 </div>
                 <p className="coach-why-text">
-                  Spiele deinen nächsten Zug gegen {activeBot.name} ({activeBot.elo} Elo). Ich
+                  Spiele deinen nächsten Zug gegen {opponentName} ({activeBot.elo} Elo). Ich
                   erkläre dir sofort, warum er gut oder schlecht ist — und was gegen Gegner auf
                   deinem Level wirklich funktioniert.
                 </p>
@@ -183,22 +366,51 @@ export function CoachPanel({
         </div>
 
         {/* Compact Bot Reply Banner shown alongside user's move feedback */}
-        {showCoachFeedback && botReplyEntry?.botDecision && !isAnalyzing && !isBotThinking && (
-          <div className="bot-reply-strip" role="status">
-            <BotAvatar avatarId={activeBot.avatarId} size={24} />
-            <span className="bot-reply-strip__text">
-              <strong>
-                {botReplyEntry.botDecision.source === 'replay-game'
-                  ? `Originalzug: ${formatFigurineSan(botReplyEntry.san, botReplyEntry.color)}`
-                  : `${activeBot.name}: ${formatFigurineSan(botReplyEntry.san, botReplyEntry.color)}`}
-              </strong>{' '}
-              — {botReplyEntry.botDecision.note}
-            </span>
-          </div>
+        {showUserFeedback && botReplyEntry && !isAnalyzing && !isBotThinking && (
+          evaluateOpponentMoves ? (
+            <button
+              type="button"
+              className={`bot-reply-strip bot-reply-strip--interactive ${
+                isAlertReply ? 'bot-reply-strip--alert' : ''
+              }`}
+              onClick={() => onChangeCoachFocus('opponent')}
+            >
+              <BotAvatar avatarId={activeBot.avatarId} size={24} />
+              {botReplyEntry.classification && (
+                <ClassificationBadge classification={botReplyEntry.classification} size="inline" />
+              )}
+              <span className="bot-reply-strip__text">
+                <strong>
+                  {botReplyEntry.botDecision?.source === 'replay-game'
+                    ? `Originalzug: ${formatFigurineSan(botReplyEntry.san, botReplyEntry.color)}`
+                    : `${opponentName}: ${formatFigurineSan(botReplyEntry.san, botReplyEntry.color)}`}
+                </strong>{' '}
+                —{' '}
+                {botReplyEntry.feedback?.whyText ??
+                  botReplyEntry.botDecision?.note ??
+                  'Klicken für Bewertung'}
+              </span>
+              <span className="bot-reply-strip__more" aria-hidden="true">
+                Details ▸
+              </span>
+            </button>
+          ) : botReplyEntry.botDecision ? (
+            <div className="bot-reply-strip" role="status">
+              <BotAvatar avatarId={activeBot.avatarId} size={24} />
+              <span className="bot-reply-strip__text">
+                <strong>
+                  {botReplyEntry.botDecision.source === 'replay-game'
+                    ? `Originalzug: ${formatFigurineSan(botReplyEntry.san, botReplyEntry.color)}`
+                    : `${opponentName}: ${formatFigurineSan(botReplyEntry.san, botReplyEntry.color)}`}
+                </strong>{' '}
+                — {botReplyEntry.botDecision.note}
+              </span>
+            </div>
+          ) : null
         )}
 
         {/* Tactical notes, personal history & Recommendations */}
-        {showCoachFeedback && coachedFeedback && autoCoach && !isAnalyzing && (
+        {(showUserFeedback || showOpponentFeedback) && coachedFeedback && autoCoach && !isAnalyzing && (
           <div className="coach-details">
             {coachedFeedback.tacticalNotes.length > 0 && (
               <ul className="coach-tactical-list">
@@ -208,18 +420,20 @@ export function CoachPanel({
               </ul>
             )}
 
-            {coachedFeedback.personalStatHere && coachedFeedback.personalStatHere.length > 0 && (
-              <p className="personal-history-line">
-                <strong>Deine Bilanz hier:</strong>{' '}
-                {coachedFeedback.personalStatHere
-                  .slice(0, 3)
-                  .map(
-                    (s) =>
-                      `${formatFigurineSan(s.san, activeSideToShow)} (${s.games}× · ${s.winRate}%)`
-                  )
-                  .join(' · ')}
-              </p>
-            )}
+            {showUserFeedback &&
+              coachedFeedback.personalStatHere &&
+              coachedFeedback.personalStatHere.length > 0 && (
+                <p className="personal-history-line">
+                  <strong>Deine Bilanz hier:</strong>{' '}
+                  {coachedFeedback.personalStatHere
+                    .slice(0, 3)
+                    .map(
+                      (s) =>
+                        `${formatFigurineSan(s.san, activeSideToShow)} (${s.games}× · ${s.winRate}%)`
+                    )
+                    .join(' · ')}
+                </p>
+              )}
 
             <div className="rec-grid">
               {coachedFeedback.practicalRec && (
@@ -247,7 +461,11 @@ export function CoachPanel({
                 >
                   <span className="rec-card__header">
                     <span className="rec-dot rec-dot--practical" aria-hidden="true" />
-                    <span>Gegen {activeBot.elo} Elo besser</span>
+                    <span>
+                      {showOpponentFeedback
+                        ? `Praxis-Alternative (${activeBot.elo} Elo)`
+                        : `Gegen ${activeBot.elo} Elo besser`}
+                    </span>
                     <span className="rec-win-chip">
                       {Math.round(coachedFeedback.practicalRec.moverWinRate)}% Siege
                     </span>
@@ -284,7 +502,11 @@ export function CoachPanel({
                 >
                   <span className="rec-card__header">
                     <span className="rec-dot rec-dot--theoretical" aria-hidden="true" />
-                    <span>Theoretisch am besten</span>
+                    <span>
+                      {showOpponentFeedback
+                        ? `Theoretisch für ${opponentName}`
+                        : 'Theoretisch am besten'}
+                    </span>
                     <span className="rec-eval-chip">{coachedFeedback.theoreticalRec.evalLabel}</span>
                   </span>
                   <strong className="rec-card__move">
@@ -302,7 +524,7 @@ export function CoachPanel({
               </p>
             )}
 
-            {coachedFeedback.retryRecommended && (
+            {showUserFeedback && coachedFeedback.retryRecommended && (
               <div className="retry-row">
                 <button type="button" className="btn-retry" onClick={onRetryMove}>
                   ↺ Zug nochmal probieren
@@ -397,7 +619,7 @@ export function CoachPanel({
                     onClick={() => onJumpToPly(row.white!.ply)}
                   >
                     <span>{formatFigurineSan(row.white.san, 'w')}</span>
-                    {row.white.classification && (
+                    {row.white.classification && (row.white.isUserMove || evaluateOpponentMoves) && (
                       <ClassificationBadge classification={row.white.classification} size="inline" />
                     )}
                   </button>
@@ -411,7 +633,7 @@ export function CoachPanel({
                     onClick={() => onJumpToPly(row.black!.ply)}
                   >
                     <span>{formatFigurineSan(row.black.san, 'b')}</span>
-                    {row.black.classification && (
+                    {row.black.classification && (row.black.isUserMove || evaluateOpponentMoves) && (
                       <ClassificationBadge classification={row.black.classification} size="inline" />
                     )}
                   </button>
