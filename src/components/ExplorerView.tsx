@@ -2,34 +2,52 @@ import { useMemo, useState } from 'react';
 import { Chess, type PieceSymbol } from 'chess.js';
 import { formatFigurineSan } from '../coach/boardAnalyzer';
 import { detectOpeningName } from '../data/curatedOpenings';
-import { getMovesForPosition } from '../data/openingDatabase';
-import type { BoardArrow, BoardTheme, Color, EloBucket } from '../types/chess';
+import { getMovesForPosition, getTimeControlLabel } from '../data/openingDatabase';
+import type {
+  BoardArrow,
+  BoardTheme,
+  Color,
+  DataSourceMode,
+  EloBucket,
+  TimeControlFilter,
+} from '../types/chess';
 import { ELO_BUCKETS } from '../types/chess';
 import { ChessBoard } from './ChessBoard';
 
 interface ExplorerViewProps {
   theme: BoardTheme;
   defaultElo: EloBucket;
+  defaultTimeControl: TimeControlFilter;
+  defaultDataSource: DataSourceMode;
+  personalWeightBoost: number;
   onPracticeFromPosition: (fen: string, sanHistory: string[], elo: EloBucket, color: Color) => void;
 }
 
 const PRESET_JUMPS: Array<{ label: string; moves: string[] }> = [
   { label: 'Startstellung', moves: [] },
-  { label: 'Nach 1. e4', moves: ['e4'] },
+  { label: 'Mein London (d4 d5 Bf4)', moves: ['d4', 'd5', 'Bf4'] },
+  { label: 'Mein Pirc (e4 d6)', moves: ['e4', 'd6'] },
   { label: 'Nach 1. e4 e5', moves: ['e4', 'e5'] },
   { label: 'Schäfermatt (2. Qh5)', moves: ['e4', 'e5', 'Qh5'] },
   { label: 'Italienisch (3. Bc4)', moves: ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4'] },
-  { label: 'Nach 1. d4 d5', moves: ['d4', 'd5'] },
 ];
 
 export function ExplorerView({
   theme,
   defaultElo,
+  defaultTimeControl,
+  defaultDataSource,
+  personalWeightBoost,
   onPracticeFromPosition,
 }: ExplorerViewProps) {
-  const [sanHistory, setSanHistory] = useState<string[]>(['e4', 'e5']);
-  const [leftElo, setLeftElo] = useState<EloBucket>(400);
-  const [rightElo, setRightElo] = useState<EloBucket>(defaultElo === 400 ? 1400 : defaultElo);
+  const [sanHistory, setSanHistory] = useState<string[]>(['d4', 'd5', 'Bf4']);
+  const [leftElo, setLeftElo] = useState<EloBucket>(defaultElo);
+  const [rightElo, setRightElo] = useState<EloBucket>(defaultElo >= 1200 ? 600 : 1200);
+  const [timeControl, setTimeControl] = useState<TimeControlFilter>(defaultTimeControl);
+  const [leftMode, setLeftMode] = useState<DataSourceMode>(
+    defaultDataSource === 'general_only' ? 'weighted_mix' : defaultDataSource
+  );
+  const [rightMode, setRightMode] = useState<DataSourceMode>('general_only');
   const [hoverArrow, setHoverArrow] = useState<BoardArrow | null>(null);
 
   const { fen, turn, lastMove } = useMemo(() => {
@@ -47,8 +65,24 @@ export function ExplorerView({
   }, [sanHistory]);
 
   const opening = useMemo(() => detectOpeningName(sanHistory), [sanHistory]);
-  const leftBook = useMemo(() => getMovesForPosition(fen, leftElo), [fen, leftElo]);
-  const rightBook = useMemo(() => getMovesForPosition(fen, rightElo), [fen, rightElo]);
+  const leftBook = useMemo(
+    () =>
+      getMovesForPosition(fen, leftElo, {
+        dataSourceMode: leftMode,
+        timeControl,
+        personalWeightBoost,
+      }),
+    [fen, leftElo, leftMode, timeControl, personalWeightBoost]
+  );
+  const rightBook = useMemo(
+    () =>
+      getMovesForPosition(fen, rightElo, {
+        dataSourceMode: rightMode,
+        timeControl,
+        personalWeightBoost,
+      }),
+    [fen, rightElo, rightMode, timeControl, personalWeightBoost]
+  );
 
   const handleBoardMove = (from: string, to: string, promotion?: PieceSymbol) => {
     const chess = new Chess(fen);
@@ -63,18 +97,19 @@ export function ExplorerView({
     }
   };
 
-  const handlePlayMoveSan = (san: string) => {
-    setSanHistory((prev) => [...prev, san]);
-    setHoverArrow(null);
-  };
-
-  const renderEloColumn = (elo: EloBucket, book: ReturnType<typeof getMovesForPosition>, onSelectElo: (e: EloBucket) => void) => (
+  const renderEloColumn = (
+    elo: EloBucket,
+    mode: DataSourceMode,
+    book: ReturnType<typeof getMovesForPosition>,
+    onSelectElo: (e: EloBucket) => void,
+    onSelectMode: (m: DataSourceMode) => void
+  ) => (
     <div className="explorer-compare-card">
       <div className="compare-card-header">
-        <label className="compare-label">
-          <span>Elo-Bereich</span>
+        <div className="compare-controls-row">
           <select
             className="setting-select setting-select--sm"
+            aria-label="Elo-Bereich wählen"
             value={elo}
             onChange={(e) => onSelectElo(Number(e.target.value) as EloBucket)}
           >
@@ -84,14 +119,22 @@ export function ExplorerView({
               </option>
             ))}
           </select>
-        </label>
-        <span className="source-tag">
-          {book.isChessComReal ? 'Chess.com' : 'Basisbuch'} · {book.totalGames} Partien
-        </span>
+          <select
+            className="setting-select setting-select--sm"
+            aria-label="Datenbankquelle wählen"
+            value={mode}
+            onChange={(e) => onSelectMode(e.target.value as DataSourceMode)}
+          >
+            <option value="mine_only">Nur meine Partien</option>
+            <option value="weighted_mix">Mix (eig. + allg.)</option>
+            <option value="general_only">Allgemeine DB</option>
+          </select>
+        </div>
+        <span className="source-tag">{book.sourceLabel}</span>
       </div>
 
       {book.moves.length === 0 ? (
-        <p className="empty-inline-text">Keine Daten für diese Stellung auf ~{elo} Elo.</p>
+        <p className="empty-inline-text">Keine Daten für diese Auswahl in dieser Stellung.</p>
       ) : (
         <ul className="explorer-bars explorer-bars--spacious">
           {book.moves.slice(0, 6).map((mv) => {
@@ -104,15 +147,19 @@ export function ExplorerView({
                 <button
                   type="button"
                   className="explorer-row"
-                  onClick={() => handlePlayMoveSan(mv.san)}
+                  onClick={() => {
+                    setSanHistory((prev) => [...prev, mv.san]);
+                    setHoverArrow(null);
+                  }}
                   onMouseEnter={() => setHoverArrow({ from: mv.from, to: mv.to, color: 'preview' })}
                   onMouseLeave={() => setHoverArrow(null)}
                 >
-                  <span className="explorer-row__san">
-                    {formatFigurineSan(mv.san, turn)}
-                  </span>
+                  <span className="explorer-row__san">{formatFigurineSan(mv.san, turn)}</span>
                   <span className="explorer-row__freq">{mv.frequencyPct.toFixed(0)}%</span>
-                  <span className="wdl-bar" aria-label={`Weiß ${Math.round(wPct)}%, Remis ${Math.round(dPct)}%, Schwarz ${Math.round(bPct)}%`}>
+                  <span
+                    className="wdl-bar"
+                    aria-label={`Weiß ${Math.round(wPct)}%, Remis ${Math.round(dPct)}%, Schwarz ${Math.round(bPct)}%`}
+                  >
                     <span className="wdl-bar__w" style={{ inlineSize: `${wPct}%` }} />
                     <span className="wdl-bar__d" style={{ inlineSize: `${dPct}%` }} />
                     <span className="wdl-bar__b" style={{ inlineSize: `${bPct}%` }} />
@@ -132,13 +179,28 @@ export function ExplorerView({
       <div className="page-header">
         <div>
           <h1 id="explorer-heading" className="page-title">
-            Gegner-Datenbank nach Elo vergleichen
+            Gegner-Datenbank & Elo-Vergleich
           </h1>
           <p className="page-subtitle">
-            Vergleiche echte Chess.com-Partien nebeneinander: Sieh sofort, wie stark sich die
-            Antworten eines {leftElo}-Elo-Gegners von {rightElo} Elo unterscheiden.
+            Vergleiche deine eigenen Partien (Umberto1896) direkt mit der allgemeinen Chess.com-DB
+            und verschiedenen Elo-Bereichen.
           </p>
         </div>
+
+        <label className="compare-label">
+          <span>Spieldauer</span>
+          <select
+            className="setting-select setting-select--sm"
+            value={timeControl}
+            onChange={(e) => setTimeControl(e.target.value as TimeControlFilter)}
+          >
+            {(['all', 'blitz', 'rapid', 'bullet', 'daily'] as TimeControlFilter[]).map((tc) => (
+              <option key={tc} value={tc}>
+                {getTimeControlLabel(tc)}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
 
       <div className="preset-jumps">
@@ -161,7 +223,7 @@ export function ExplorerView({
         <div className="explorer-board-col">
           <ChessBoard
             fen={fen}
-            orientation="w"
+            orientation={sanHistory[0] === 'e4' && sanHistory[1] === 'd6' ? 'b' : 'w'}
             interactive
             theme={theme}
             lastMove={lastMove}
@@ -172,7 +234,9 @@ export function ExplorerView({
           <div className="explorer-board-footer">
             <div className="explorer-pos-label">
               <strong>{opening ? `${opening.eco} · ${opening.name}` : 'Startstellung'}</strong>
-              <span>{sanHistory.length > 0 ? sanHistory.join(' ') : 'Ziehe eine Figur oder wähle einen Zug'}</span>
+              <span>
+                {sanHistory.length > 0 ? sanHistory.join(' ') : 'Ziehe eine Figur oder wähle einen Zug'}
+              </span>
             </div>
             <div className="explorer-board-actions">
               <button
@@ -195,13 +259,19 @@ export function ExplorerView({
         </div>
 
         <div className="explorer-compare-col">
-          {renderEloColumn(leftElo, leftBook, setLeftElo)}
-          {renderEloColumn(rightElo, rightBook, setRightElo)}
+          {renderEloColumn(leftElo, leftMode, leftBook, setLeftElo, setLeftMode)}
+          {renderEloColumn(rightElo, rightMode, rightBook, setRightElo, setRightMode)}
           <p className="explorer-legend">
-            <span className="legend-item"><span className="legend-swatch legend-swatch--w" /> Weiß-Sieg</span>
-            <span className="legend-item"><span className="legend-swatch legend-swatch--d" /> Remis</span>
-            <span className="legend-item"><span className="legend-swatch legend-swatch--b" /> Schwarz-Sieg</span>
-            <span className="legend-item">· Klick auf einen Zug spielt ihn direkt auf dem Brett.</span>
+            <span className="legend-item">
+              <span className="legend-swatch legend-swatch--w" /> Weiß-Sieg
+            </span>
+            <span className="legend-item">
+              <span className="legend-swatch legend-swatch--d" /> Remis
+            </span>
+            <span className="legend-item">
+              <span className="legend-swatch legend-swatch--b" /> Schwarz-Sieg
+            </span>
+            <span className="legend-item">· Klick auf einen Zug spielt ihn direkt aufs Brett.</span>
           </p>
         </div>
       </div>

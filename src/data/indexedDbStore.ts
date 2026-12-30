@@ -1,17 +1,27 @@
+import seedRaw from './umberto-seed.json';
 import type {
   BookMoveRaw,
   MoveClassification,
+  StoredUserGame,
+  TimeControlFilter,
   TrainingStats,
+  UserBookByTimeClass,
   UserChessComProfile,
+  UserOwnMovesByTimeClass,
+  UserSeedBundle,
 } from '../types/chess';
 
 const DB_NAME = 'low-elo-chess-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORE_USER_BOOK = 'userBook';
 const STORE_META = 'meta';
 
 export type UserBookMap = Record<string, Record<string, BookMoveRaw[]>>;
+
+const TIME_KEYS: TimeControlFilter[] = ['all', 'rapid', 'blitz', 'bullet', 'daily'];
+
+const seedBundle = seedRaw as unknown as UserSeedBundle;
 
 const DEFAULT_STATS: TrainingStats = {
   gamesPlayed: 0,
@@ -21,9 +31,22 @@ const DEFAULT_STATS: TrainingStats = {
   practicedOpenings: {},
 };
 
-let memoryUserBook: UserBookMap = {};
-let memoryProfile: UserChessComProfile | null = null;
+function createEmptyBookByTimeClass(): UserBookByTimeClass {
+  return { all: {}, rapid: {}, blitz: {}, bullet: {}, daily: {} };
+}
+
+function createEmptyOwnMoves(): UserOwnMovesByTimeClass {
+  return { all: {}, rapid: {}, blitz: {}, bullet: {}, daily: {} };
+}
+
+// Start pre-seeded in memory from bundled Umberto1896 data so offline & unit tests work immediately!
+let memoryUserBookByTc: UserBookByTimeClass = seedBundle.bookByTimeClass ?? createEmptyBookByTimeClass();
+let memoryOwnMovesByTc: UserOwnMovesByTimeClass = seedBundle.userOwnMoves ?? createEmptyOwnMoves();
+let memoryStoredGames: StoredUserGame[] = seedBundle.games ?? [];
+let memoryGeneralExtraBook: UserBookMap = {};
+let memoryProfile: UserChessComProfile | null = seedBundle.profile ?? null;
 let memoryStats: TrainingStats = { ...DEFAULT_STATS };
+let memoryHydrated = false;
 
 function canUseIndexedDb(): boolean {
   return typeof indexedDB !== 'undefined';
@@ -83,27 +106,13 @@ async function idbSet<T>(storeName: string, key: string, value: T): Promise<void
   });
 }
 
-export async function loadUserBook(): Promise<UserBookMap> {
-  const stored = await idbGet<UserBookMap>(STORE_USER_BOOK, 'positions');
-  if (stored) {
-    memoryUserBook = stored;
-    return stored;
-  }
-  return memoryUserBook;
-}
-
-export async function mergeIntoUserBook(incoming: UserBookMap): Promise<UserBookMap> {
-  const current = await loadUserBook();
-  const merged: UserBookMap = { ...current };
-
+function mergeRawBookMaps(base: UserBookMap, incoming: UserBookMap): UserBookMap {
+  const merged: UserBookMap = { ...base };
   for (const [fen, buckets] of Object.entries(incoming)) {
     const existingBuckets = merged[fen] ? { ...merged[fen] } : {};
     for (const [bucket, moves] of Object.entries(buckets)) {
-      const existingMoves = existingBuckets[bucket] ? [...existingBuckets[bucket]] : [];
       const moveMap = new Map<string, BookMoveRaw>();
-      for (const m of existingMoves) {
-        moveMap.set(m.m, { ...m });
-      }
+      for (const m of existingBuckets[bucket] ?? []) moveMap.set(m.m, { ...m });
       for (const m of moves) {
         const prev = moveMap.get(m.m);
         if (prev) {
@@ -121,26 +130,126 @@ export async function mergeIntoUserBook(incoming: UserBookMap): Promise<UserBook
     }
     merged[fen] = existingBuckets;
   }
-
-  memoryUserBook = merged;
-  await idbSet(STORE_USER_BOOK, 'positions', merged);
   return merged;
 }
 
+export async function loadUserBook(): Promise<UserBookMap> {
+  const storedByTc = await idbGet<UserBookByTimeClass>(STORE_USER_BOOK, 'positionsByTc');
+  const storedOwn = await idbGet<UserOwnMovesByTimeClass>(STORE_USER_BOOK, 'ownMovesByTc');
+  const storedGames = await idbGet<StoredUserGame[]>(STORE_USER_BOOK, 'storedGames');
+  const storedExtra = await idbGet<UserBookMap>(STORE_USER_BOOK, 'generalExtra');
+  const storedProfile = await idbGet<UserChessComProfile | null>(STORE_META, 'chesscomProfile');
+
+  if (storedByTc && Object.keys(storedByTc.all ?? {}).length > 0) {
+    memoryUserBookByTc = storedByTc;
+  } else {
+    memoryUserBookByTc = seedBundle.bookByTimeClass ?? createEmptyBookByTimeClass();
+  }
+
+  if (storedOwn && Object.keys(storedOwn.all ?? {}).length > 0) {
+    memoryOwnMovesByTc = storedOwn;
+  } else {
+    memoryOwnMovesByTc = seedBundle.userOwnMoves ?? createEmptyOwnMoves();
+  }
+
+  if (storedGames && storedGames.length > 0) {
+    memoryStoredGames = storedGames;
+  } else {
+    memoryStoredGames = seedBundle.games ?? [];
+  }
+
+  if (storedExtra) {
+    memoryGeneralExtraBook = storedExtra;
+  }
+
+  // Prefer IndexedDB profile only if newer than bundled seed (or different user)
+  if (storedProfile) {
+    const seedTime = Date.parse(seedBundle.profile?.lastSyncIso ?? '1970-01-01');
+    const storedTime = Date.parse(storedProfile.lastSyncIso ?? '1970-01-01');
+    if (
+      storedProfile.username.toLowerCase() !== seedBundle.profile.username.toLowerCase() ||
+      storedTime >= seedTime
+    ) {
+      memoryProfile = storedProfile;
+    } else {
+      memoryProfile = seedBundle.profile;
+    }
+  } else {
+    memoryProfile = seedBundle.profile;
+  }
+
+  memoryHydrated = true;
+  return memoryUserBookByTc.all;
+}
+
+export async function saveFullUserDataset(params: {
+  bookByTimeClass: UserBookByTimeClass;
+  ownMovesByTimeClass: UserOwnMovesByTimeClass;
+  games: StoredUserGame[];
+  profile: UserChessComProfile;
+  mergeWithExistingGames?: boolean;
+}): Promise<void> {
+  let finalGames = params.games;
+  if (params.mergeWithExistingGames && memoryStoredGames.length > 0) {
+    const sameUser =
+      memoryProfile?.username.toLowerCase() === params.profile.username.toLowerCase();
+    if (sameUser) {
+      const byUrl = new Map<string, StoredUserGame>();
+      for (const g of memoryStoredGames) byUrl.set(g.url, g);
+      for (const g of params.games) byUrl.set(g.url, g);
+      finalGames = Array.from(byUrl.values())
+        .sort((a, b) => b.endTime - a.endTime)
+        .slice(0, 220);
+    }
+  }
+
+  memoryUserBookByTc = params.bookByTimeClass;
+  memoryOwnMovesByTc = params.ownMovesByTimeClass;
+  memoryStoredGames = finalGames;
+  memoryProfile = params.profile;
+
+  await Promise.all([
+    idbSet(STORE_USER_BOOK, 'positionsByTc', params.bookByTimeClass),
+    idbSet(STORE_USER_BOOK, 'ownMovesByTc', params.ownMovesByTimeClass),
+    idbSet(STORE_USER_BOOK, 'storedGames', finalGames),
+    idbSet(STORE_META, 'chesscomProfile', params.profile),
+  ]);
+}
+
+export async function mergeIntoGeneralExtraBook(incoming: UserBookMap): Promise<UserBookMap> {
+  const merged = mergeRawBookMaps(memoryGeneralExtraBook, incoming);
+  memoryGeneralExtraBook = merged;
+  await idbSet(STORE_USER_BOOK, 'generalExtra', merged);
+  return merged;
+}
+
+// Keep legacy export name working for any callers
+export async function mergeIntoUserBook(incoming: UserBookMap): Promise<UserBookMap> {
+  return mergeIntoGeneralExtraBook(incoming);
+}
+
+export async function resetToDefaultUmbertoSeed(): Promise<void> {
+  memoryUserBookByTc = seedBundle.bookByTimeClass ?? createEmptyBookByTimeClass();
+  memoryOwnMovesByTc = seedBundle.userOwnMoves ?? createEmptyOwnMoves();
+  memoryStoredGames = seedBundle.games ?? [];
+  memoryGeneralExtraBook = {};
+  memoryProfile = seedBundle.profile ?? null;
+  await Promise.all([
+    idbSet(STORE_USER_BOOK, 'positionsByTc', null),
+    idbSet(STORE_USER_BOOK, 'ownMovesByTc', null),
+    idbSet(STORE_USER_BOOK, 'storedGames', null),
+    idbSet(STORE_USER_BOOK, 'generalExtra', {}),
+    idbSet(STORE_META, 'chesscomProfile', null),
+    idbSet(STORE_META, 'extraSampleGames', 0),
+  ]);
+}
+
 export async function clearUserBookData(): Promise<void> {
-  memoryUserBook = {};
-  memoryProfile = null;
-  await idbSet(STORE_USER_BOOK, 'positions', {});
-  await idbSet(STORE_META, 'chesscomProfile', null);
-  await idbSet(STORE_META, 'extraSampleGames', 0);
+  await resetToDefaultUmbertoSeed();
 }
 
 export async function loadUserProfile(): Promise<UserChessComProfile | null> {
-  const stored = await idbGet<UserChessComProfile | null>(STORE_META, 'chesscomProfile');
-  if (stored) {
-    memoryProfile = stored;
-    return stored;
-  }
+  if (!memoryHydrated) await loadUserBook();
   return memoryProfile;
 }
 
@@ -201,10 +310,37 @@ export async function recordSessionComplete(accuracy: number, openingId?: string
   return next;
 }
 
-export function getMemoryUserBook(): UserBookMap {
-  return memoryUserBook;
+export function getMemoryUserBook(timeControl: TimeControlFilter = 'all'): UserBookMap {
+  return memoryUserBookByTc[timeControl] ?? memoryUserBookByTc.all ?? {};
 }
 
-export function countUserBookPositions(book: UserBookMap = memoryUserBook): number {
-  return Object.keys(book).length;
+export function getMemoryUserOwnMoves(
+  timeControl: TimeControlFilter = 'all'
+): Record<string, BookMoveRaw[]> {
+  return memoryOwnMovesByTc[timeControl] ?? memoryOwnMovesByTc.all ?? {};
+}
+
+export function getMemoryGeneralExtraBook(): UserBookMap {
+  return memoryGeneralExtraBook;
+}
+
+export function getMemoryStoredGames(): StoredUserGame[] {
+  return memoryStoredGames;
+}
+
+export function getSeedProfile(): UserChessComProfile {
+  return seedBundle.profile;
+}
+
+export function getMemoryCountsByTimeClass(): Partial<Record<TimeControlFilter, number>> {
+  const out: Partial<Record<TimeControlFilter, number>> = { all: memoryStoredGames.length };
+  for (const tc of TIME_KEYS) {
+    if (tc === 'all') continue;
+    out[tc] = memoryStoredGames.filter((g) => g.timeClass === tc).length;
+  }
+  return out;
+}
+
+export function countUserBookPositions(timeControl: TimeControlFilter = 'all'): number {
+  return Object.keys(getMemoryUserBook(timeControl)).length;
 }

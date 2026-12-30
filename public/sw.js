@@ -1,18 +1,27 @@
-const CACHE_NAME = 'low-elo-chess-v2';
-const PRECACHE_URLS = [
-  '/',
-  '/index.html',
-  '/manifest.webmanifest',
-  '/icon.svg',
-  '/stockfish/stockfish-19-lite-single.js',
-  '/stockfish/stockfish-19-lite-single.wasm',
+const CACHE_NAME = 'low-elo-chess-v3';
+const RELATIVE_PRECACHE = [
+  '',
+  'index.html',
+  'manifest.webmanifest',
+  'icon.svg',
+  'apple-touch-icon.png',
+  'icon-192.png',
+  'icon-512.png',
+  'stockfish/stockfish-19-lite-single.js',
+  'stockfish/stockfish-19-lite-single.wasm',
 ];
 
+function getScopeUrl() {
+  return self.registration.scope || `${self.location.origin}/`;
+}
+
 self.addEventListener('install', (event) => {
+  const scope = getScopeUrl();
+  const urls = RELATIVE_PRECACHE.map((p) => new URL(p, scope).toString());
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_URLS).catch(() => {}))
+      .then((cache) => Promise.allSettled(urls.map((u) => cache.add(u))))
       .then(() => self.skipWaiting())
   );
 });
@@ -21,11 +30,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) =>
-        Promise.all(
-          keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))
-        )
-      )
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -46,6 +51,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  const scope = getScopeUrl();
+  const indexUrl = new URL('index.html', scope).toString();
+  const rootUrl = new URL('', scope).toString();
+
   // Network-first for HTML navigation so rebuilt deployments never hit stale asset hashes
   if (req.mode === 'navigate') {
     event.respondWith(
@@ -53,11 +62,11 @@ self.addEventListener('fetch', (event) => {
         .then((response) => {
           if (response && response.status === 200 && response.type === 'basic') {
             const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', clone)).catch(() => {});
+            caches.open(CACHE_NAME).then((cache) => cache.put(indexUrl, clone)).catch(() => {});
           }
           return response;
         })
-        .catch(() => caches.match('/index.html').then((r) => r || caches.match('/')))
+        .catch(() => caches.match(indexUrl).then((r) => r || caches.match(rootUrl)))
     );
     return;
   }

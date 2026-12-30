@@ -1,10 +1,13 @@
 import { Chess } from 'chess.js';
 import { describe, expect, it } from 'vitest';
 import { OPENINGS_CATALOG, detectOpeningName } from '../data/curatedOpenings';
+import { getMemoryStoredGames, getSeedProfile } from '../data/indexedDbStore';
 import {
   getChessComBundleMeta,
   getMovesForPosition,
+  getPersonalMoveStats,
   getPracticalRecommendation,
+  getRecommendedEloForTimeControl,
   isBookMove,
 } from '../data/openingDatabase';
 
@@ -19,10 +22,63 @@ describe('openingDatabase & curatedOpenings', () => {
     expect(meta.gamesByBucket['1600']).toBeGreaterThan(0);
   });
 
+  it('loads Umberto1896 seed profile, games, and maps time classes to right Elo buckets', () => {
+    const profile = getSeedProfile();
+    expect(profile.username.toLowerCase()).toBe('umberto1896');
+    expect(profile.blitzRating).toBeGreaterThan(0);
+    expect(profile.dailyRating).toBeGreaterThan(profile.bulletRating ?? 0);
+
+    const games = getMemoryStoredGames();
+    expect(games.length).toBeGreaterThanOrEqual(50);
+    expect(games[0].moves.length).toBeGreaterThanOrEqual(2);
+
+    expect(getRecommendedEloForTimeControl(profile, 'bullet')).toBe(400);
+    expect(getRecommendedEloForTimeControl(profile, 'blitz')).toBe(600);
+    expect(getRecommendedEloForTimeControl(profile, 'rapid')).toBe(600);
+    expect(getRecommendedEloForTimeControl(profile, 'daily')).toBe(1200);
+  });
+
+  it('supports mine_only, weighted_mix, and general_only database modes cleanly', () => {
+    const startFen = new Chess().fen();
+    const mine = getMovesForPosition(startFen, 600, {
+      dataSourceMode: 'mine_only',
+      timeControl: 'blitz',
+    });
+    const mix = getMovesForPosition(startFen, 600, {
+      dataSourceMode: 'weighted_mix',
+      timeControl: 'blitz',
+      personalWeightBoost: 3,
+    });
+    const gen = getMovesForPosition(startFen, 600, {
+      dataSourceMode: 'general_only',
+      timeControl: 'blitz',
+    });
+
+    expect(mine.modeUsed).toBe('mine_only');
+    expect(mine.personalGames).toBeGreaterThan(0);
+    expect(mine.generalGames).toBe(0);
+    expect(mine.personalWeightPct).toBe(100);
+
+    expect(gen.modeUsed).toBe('general_only');
+    expect(gen.personalGames).toBe(0);
+    expect(gen.generalGames).toBeGreaterThan(0);
+    expect(gen.personalWeightPct).toBe(0);
+
+    expect(mix.modeUsed).toBe('weighted_mix');
+    expect(mix.personalGames).toBeGreaterThan(0);
+    expect(mix.generalGames).toBeGreaterThan(0);
+    expect(mix.personalWeightPct).toBeGreaterThan(0);
+    expect(mix.personalWeightPct).toBeLessThanOrEqual(72);
+
+    const ownStart = getPersonalMoveStats(startFen, 'blitz');
+    expect(ownStart.length).toBeGreaterThan(0);
+    expect(ownStart[0].games).toBeGreaterThan(0);
+  });
+
   it('returns legal Chess.com moves for start position at 400 and 1600 Elo', () => {
     const startFen = new Chess().fen();
-    const res400 = getMovesForPosition(startFen, 400);
-    const res1600 = getMovesForPosition(startFen, 1600);
+    const res400 = getMovesForPosition(startFen, 400, { dataSourceMode: 'general_only' });
+    const res1600 = getMovesForPosition(startFen, 1600, { dataSourceMode: 'general_only' });
 
     expect(res400.isChessComReal).toBe(true);
     expect(res400.moves.length).toBeGreaterThanOrEqual(3);
@@ -51,20 +107,25 @@ describe('openingDatabase & curatedOpenings', () => {
 
   it('produces practical recommendation with win rate and expected replies', () => {
     const startFen = new Chess().fen();
-    const rec = getPracticalRecommendation(startFen, 600, [
-      {
-        multipv: 1,
-        uci: 'e2e4',
-        san: 'e4',
-        from: 'e2',
-        to: 'e4',
-        cp: 30,
-        mate: null,
-        pvUci: ['e2e4'],
-        pvSan: ['e4'],
-        depth: 10,
-      },
-    ]);
+    const rec = getPracticalRecommendation(
+      startFen,
+      600,
+      [
+        {
+          multipv: 1,
+          uci: 'e2e4',
+          san: 'e4',
+          from: 'e2',
+          to: 'e4',
+          cp: 30,
+          mate: null,
+          pvUci: ['e2e4'],
+          pvSan: ['e4'],
+          depth: 10,
+        },
+      ],
+      { dataSourceMode: 'weighted_mix', timeControl: 'blitz' }
+    );
     expect(rec).not.toBeNull();
     expect(rec!.games).toBeGreaterThan(0);
     expect(rec!.moverWinRate).toBeGreaterThan(0);

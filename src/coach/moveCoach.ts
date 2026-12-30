@@ -1,6 +1,13 @@
 import { Chess } from 'chess.js';
-import { getPositionNote, getPracticalRecommendation, getMovesForPosition, isBookMove } from '../data/openingDatabase';
+import {
+  getMovesForPosition,
+  getPersonalMoveStats,
+  getPositionNote,
+  getPracticalRecommendation,
+  isBookMove,
+} from '../data/openingDatabase';
 import type {
+  DatabaseQueryOptions,
   EloBucket,
   EngineAnalysis,
   EngineLine,
@@ -30,6 +37,8 @@ export interface BuildMoveFeedbackParams {
   refutationLine: EngineLine | null;
   prevMoveWasError?: boolean;
   previousMoverSquares?: string[];
+  dbOptions?: DatabaseQueryOptions;
+  originalGameMoveSan?: string;
 }
 
 export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback {
@@ -56,7 +65,6 @@ export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback
   const isEngineBest = bestLine ? bestLine.san === params.moveSan || bestLine.uci === params.moveUci : false;
   const isKnownBook = isBookMove(params.fenBefore, params.moveSan, params.ply);
 
-  // Board-level deterministic insights
   const insights = analyzeMoveOnBoard(
     params.fenBefore,
     params.moveSan,
@@ -64,12 +72,18 @@ export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback
     params.previousMoverSquares ?? []
   );
 
-  // Practical recommendation from Elo-specific Chess.com DB
-  const practicalRec = getPracticalRecommendation(params.fenBefore, params.opponentElo, linesBefore);
+  const dbOpts = params.dbOptions ?? {};
+  const practicalRec = getPracticalRecommendation(
+    params.fenBefore,
+    params.opponentElo,
+    linesBefore,
+    dbOpts
+  );
 
-  // Book stats for the played move itself (for Tricky detection)
-  const bookBefore = getMovesForPosition(params.fenBefore, params.opponentElo);
+  const bookBefore = getMovesForPosition(params.fenBefore, params.opponentElo, dbOpts);
   const playedStat = bookBefore.moves.find((m) => m.san === params.moveSan);
+
+  const personalStatHere = getPersonalMoveStats(params.fenBefore, dbOpts.timeControl ?? 'all');
 
   const createsDirectThreat = Boolean(
     insights &&
@@ -96,7 +110,6 @@ export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback
     createsDirectThreat,
   });
 
-  // Theoretical recommendation (Stockfish #1)
   let theoreticalRec: TheoreticalRecommendation | null = null;
   if (bestLine) {
     const evalLabel = formatEvalLabel(bestLine.cp, bestLine.mate);
@@ -113,15 +126,13 @@ export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback
     };
   }
 
-  // Expected opponent replies in the NEW position
-  const bookAfter = getMovesForPosition(params.fenAfter, params.opponentElo);
+  const bookAfter = getMovesForPosition(params.fenAfter, params.opponentElo, dbOpts);
   const opponentExpectedReplies = bookAfter.moves.slice(0, 3);
 
   const openingNote = getPositionNote(params.fenBefore);
   const meta = CLASSIFICATION_META[classification];
   const tacticalNotes: string[] = [];
 
-  // Build crisp, understandable German "Warum" explanation
   const playedFig = formatFigurineSan(params.moveSan, mover);
   let whyText = '';
 
@@ -175,7 +186,6 @@ export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback
       tacticalNotes.push(`Verpasste Idee: ${describeMoveIdea(params.fenBefore, bestLine.san, params.ply)}`);
     }
   } else {
-    // inaccuracy, mistake, blunder
     const allowedMate =
       params.evalAfterMateWhite !== null && sign * params.evalAfterMateWhite < 0
         ? Math.abs(params.evalAfterMateWhite)
@@ -210,7 +220,16 @@ export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback
     }
   }
 
-  // Additional practical & theoretical alignment hints
+  // Note comparison against the original move in Replay Mode
+  if (params.originalGameMoveSan) {
+    const origFig = formatFigurineSan(params.originalGameMoveSan, mover);
+    if (params.originalGameMoveSan === params.moveSan) {
+      tacticalNotes.unshift(`Originalpartie: Genau wie damals gespielt (${origFig}).`);
+    } else {
+      tacticalNotes.unshift(`Originalpartie: Damals hast du hier ${origFig} gespielt — jetzt testest du ${playedFig}.`);
+    }
+  }
+
   const userPlayedBestPractical = practicalRec ? practicalRec.san === params.moveSan : false;
   const userPlayedBestTheoretical = bestLine ? bestLine.san === params.moveSan : false;
 
@@ -251,5 +270,7 @@ export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback
     userPlayedBestTheoretical,
     retryRecommended,
     openingNote,
+    personalStatHere: personalStatHere.length > 0 ? personalStatHere : undefined,
+    originalGameMoveSan: params.originalGameMoveSan,
   };
 }

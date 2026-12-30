@@ -1,15 +1,25 @@
 import { Chess } from 'chess.js';
-import { detectOpeningName, normalizeFen } from './curatedOpenings';
+import { normalizeFen } from './curatedOpenings';
 import { getEloBucketForRating } from './openingDatabase';
 import {
   addExtraSampleGames,
-  mergeIntoUserBook,
-  saveUserProfile,
+  loadUserProfile,
+  mergeIntoGeneralExtraBook,
+  saveFullUserDataset,
   type UserBookMap,
 } from './indexedDbStore';
-import type { BookMoveRaw, UserChessComProfile } from '../types/chess';
+import type {
+  BookMoveRaw,
+  StoredUserGame,
+  TimeClass,
+  UserBookByTimeClass,
+  UserChessComProfile,
+  UserOwnMovesByTimeClass,
+} from '../types/chess';
 
-const MAX_PLIES = 12;
+const MAX_BOOK_PLIES = 14;
+const MAX_GAME_PLIES = 120;
+const TIME_CLASSES: TimeClass[] = ['rapid', 'blitz', 'bullet', 'daily'];
 
 interface RawChessComGame {
   url?: string;
@@ -17,6 +27,9 @@ interface RawChessComGame {
   rules?: string;
   rated?: boolean;
   time_class?: string;
+  time_control?: string;
+  end_time?: number;
+  eco?: string;
   white?: { username?: string; rating?: number; result?: string };
   black?: { username?: string; rating?: number; result?: string };
 }
@@ -38,17 +51,52 @@ function extractMovesFromPgn(pgn: string): string[] {
     .filter((t) => t.length > 0 && t !== '*');
 }
 
-function addMove(
-  book: UserBookMap,
-  normFen: string,
-  bucket: string,
-  san: string,
-  outcome: 'w' | 'd' | 'b'
-) {
+function extractPgnTag(pgn: string, tag: string): string {
+  const re = new RegExp(`^\\[${tag}\\s+"([^"]*)"\\]`, 'm');
+  const m = pgn.match(re);
+  return m ? m[1] : '';
+}
+
+function formatOpeningFromEcoUrl(ecoUrl: string, eco: string): string {
+  if (!ecoUrl) return eco ? `Eröffnung ${eco}` : 'Unbekannte Eröffnung';
+  const slug = ecoUrl.split('/').filter(Boolean).pop() || '';
+  const cleaned = slug.replace(/\.\.\./g, ' ').replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned.split(' ').slice(0, 6).join(' ') || (eco ? `Eröffnung ${eco}` : 'Unbekannte Eröffnung');
+}
+
+function getTerminationLabel(opponentResult?: string, userResult?: string): string {
+  const res = opponentResult === 'win' ? userResult : opponentResult;
+  if (res === 'checkmated') return 'Schachmatt';
+  if (res === 'resigned') return 'Aufgabe';
+  if (res === 'timeout') return 'Zeit';
+  if (res === 'abandoned') return 'Abbruch';
+  if (res === 'agreed') return 'Remis vereinbart';
+  if (res === 'stalemate') return 'Patt';
+  if (res === 'repetition') return 'Wiederholung';
+  if (res === 'insufficient') return 'Materialmangel';
+  if (res === 'timevsinsufficient') return 'Zeit vs. Material';
+  return res || '';
+}
+
+function addBookMove(book: UserBookMap, normFen: string, bucket: string, san: string, outcome: 'w' | 'd' | 'b') {
   if (!book[normFen]) book[normFen] = {};
   if (!book[normFen][bucket]) book[normFen][bucket] = [];
   const list = book[normFen][bucket];
   let item = list.find((m: BookMoveRaw) => m.m === san);
+  if (!item) {
+    item = { m: san, g: 0, w: 0, d: 0, b: 0 };
+    list.push(item);
+  }
+  item.g += 1;
+  if (outcome === 'w') item.w += 1;
+  else if (outcome === 'b') item.b += 1;
+  else item.d += 1;
+}
+
+function addOwnMove(ownMap: Record<string, BookMoveRaw[]>, normFen: string, san: string, outcome: 'w' | 'd' | 'b') {
+  if (!ownMap[normFen]) ownMap[normFen] = [];
+  const list = ownMap[normFen];
+  let item = list.find((m) => m.m === san);
   if (!item) {
     item = { m: san, g: 0, w: 0, d: 0, b: 0 };
     list.push(item);
@@ -67,15 +115,16 @@ function getOutcome(game: RawChessComGame): 'w' | 'd' | 'b' {
 
 export async function importChessComUserGames(
   username: string,
-  maxMonths = 3,
-  onProgress?: (msg: string) => void
+  maxMonths = 6,
+  onProgress?: (msg: string) => void,
+  mergeWithExistingGames = false
 ): Promise<UserChessComProfile> {
   const cleanUser = username.trim().toLowerCase();
   if (!cleanUser) {
     throw new Error('Bitte gib einen gültigen Chess.com-Benutzernamen ein.');
   }
 
-  onProgress?.(`Lade Profil und Archivliste von ${cleanUser}...`);
+  onProgress?.(`Lade Profil und Archivliste von ${username.trim()}…`);
 
   const statsPromise = fetch(`https://api.chess.com/pub/player/${encodeURIComponent(cleanUser)}/stats`)
     .then((r) => (r.ok ? r.json() : null))
@@ -92,15 +141,33 @@ export async function importChessComUserGames(
   }
 
   const archJson = (await archRes.json()) as { archives?: string[] };
-  const archives = (archJson.archives ?? []).slice(-maxMonths);
+  const archives = (archJson.archives ?? []).slice(-maxMonths).reverse();
   if (archives.length === 0) {
     throw new Error('Für diesen Account wurden keine öffentlichen Partien gefunden.');
   }
 
-  const userBook: UserBookMap = {};
+  const bookByTimeClass: UserBookByTimeClass = {
+    all: {},
+    rapid: {},
+    blitz: {},
+    bullet: {},
+    daily: {},
+  };
+  const ownMovesByTimeClass: UserOwnMovesByTimeClass = {
+    all: {},
+    rapid: {},
+    blitz: {},
+    bullet: {},
+    daily: {},
+  };
   const openingMap = new Map<string, { games: number; wins: number }>();
+  const openingByColor: {
+    w: Map<string, { name: string; moves: string[]; games: number; wins: number }>;
+    b: Map<string, { name: string; moves: string[]; games: number; wins: number }>;
+  } = { w: new Map(), b: new Map() };
   const replyMap = new Map<string, { positionLabel: string; replySan: string; count: number }>();
   const seenUrls = new Set<string>();
+  const storedGames: StoredUserGame[] = [];
 
   let totalGamesImported = 0;
   let winCount = 0;
@@ -109,16 +176,17 @@ export async function importChessComUserGames(
 
   for (let i = 0; i < archives.length; i++) {
     const url = archives[i];
-    onProgress?.(`Lade Monatsarchiv ${i + 1} von ${archives.length}...`);
+    onProgress?.(`Lade Monatsarchiv ${i + 1} von ${archives.length}…`);
     const res = await fetch(url);
     if (!res.ok) continue;
     const data = (await res.json()) as { games?: RawChessComGame[] };
     const games = data.games ?? [];
 
     for (const game of games) {
-      if (game.rules !== 'chess' || !game.pgn) continue;
-      if (game.url && seenUrls.has(game.url)) continue;
-      if (game.url) seenUrls.add(game.url);
+      if (game.rules !== 'chess' || !game.pgn || !game.url) continue;
+      if (seenUrls.has(game.url)) continue;
+      const tc = game.time_class as TimeClass;
+      if (!TIME_CLASSES.includes(tc)) continue;
 
       const whiteName = game.white?.username?.toLowerCase();
       const blackName = game.black?.username?.toLowerCase();
@@ -126,22 +194,23 @@ export async function importChessComUserGames(
       const userIsBlack = blackName === cleanUser;
       if (!userIsWhite && !userIsBlack) continue;
 
-      const whiteRating = Number(game.white?.rating ?? 800);
-      const blackRating = Number(game.black?.rating ?? 800);
+      const whiteRating = Number(game.white?.rating ?? 600);
+      const blackRating = Number(game.black?.rating ?? 600);
       const outcome = getOutcome(game);
-
-      const userWon = (userIsWhite && outcome === 'w') || (userIsBlack && outcome === 'b');
-      const userDrew = outcome === 'd';
-      if (userWon) winCount++;
-      else if (userDrew) drawCount++;
-      else lossCount++;
+      const userColor: 'w' | 'b' = userIsWhite ? 'w' : 'b';
+      const userResult: 'win' | 'draw' | 'loss' =
+        (userIsWhite && outcome === 'w') || (userIsBlack && outcome === 'b')
+          ? 'win'
+          : outcome === 'd'
+          ? 'draw'
+          : 'loss';
 
       const tokens = extractMovesFromPgn(game.pgn);
       if (tokens.length < 2) continue;
 
       const chess = new Chess();
       const playedSan: string[] = [];
-      const limit = Math.min(tokens.length, MAX_PLIES);
+      const limit = Math.min(tokens.length, MAX_GAME_PLIES);
 
       for (let ply = 0; ply < limit; ply++) {
         const turn = chess.turn();
@@ -157,30 +226,71 @@ export async function importChessComUserGames(
         }
         if (!moveObj) break;
 
-        addMove(userBook, normFen, bucket, moveObj.san, outcome);
+        if (ply < MAX_BOOK_PLIES) {
+          addBookMove(bookByTimeClass.all, normFen, bucket, moveObj.san, outcome);
+          addBookMove(bookByTimeClass[tc], normFen, bucket, moveObj.san, outcome);
 
-        // Track opponent's first reply habits against this user
-        const isOpponent = (userIsWhite && turn === 'b') || (userIsBlack && turn === 'w');
-        if (isOpponent && ply >= 1 && ply <= 3) {
-          const prevLabel = playedSan.length > 0 ? playedSan.join(' ') : 'Start';
-          const key = `${prevLabel}=>${moveObj.san}`;
-          const prev = replyMap.get(key);
-          if (prev) prev.count++;
-          else replyMap.set(key, { positionLabel: prevLabel, replySan: moveObj.san, count: 1 });
+          if (turn === userColor) {
+            addOwnMove(ownMovesByTimeClass.all, normFen, moveObj.san, outcome);
+            addOwnMove(ownMovesByTimeClass[tc], normFen, moveObj.san, outcome);
+          }
+
+          const isOpponent = turn !== userColor;
+          if (isOpponent && ply >= 1 && ply <= 3) {
+            const prevLabel = playedSan.length > 0 ? playedSan.join(' ') : 'Start';
+            const key = `${prevLabel}=>${moveObj.san}`;
+            const prev = replyMap.get(key);
+            if (prev) prev.count++;
+            else replyMap.set(key, { positionLabel: prevLabel, replySan: moveObj.san, count: 1 });
+          }
         }
 
         playedSan.push(moveObj.san);
       }
 
-      const opening = detectOpeningName(playedSan);
-      if (opening) {
-        const prev = openingMap.get(opening.name) ?? { games: 0, wins: 0 };
-        prev.games += 1;
-        if (userWon) prev.wins += 1;
-        openingMap.set(opening.name, prev);
-      }
-
+      if (playedSan.length < 2) continue;
+      seenUrls.add(game.url);
       totalGamesImported++;
+      if (userResult === 'win') winCount++;
+      else if (userResult === 'draw') drawCount++;
+      else lossCount++;
+
+      const eco = extractPgnTag(game.pgn, 'ECO');
+      const ecoUrl = extractPgnTag(game.pgn, 'ECOUrl') || game.eco || '';
+      const openingName = formatOpeningFromEcoUrl(ecoUrl, eco);
+
+      const prevOp = openingMap.get(openingName) ?? { games: 0, wins: 0 };
+      prevOp.games += 1;
+      if (userResult === 'win') prevOp.wins += 1;
+      openingMap.set(openingName, prevOp);
+
+      const prefixMoves = playedSan.slice(0, 6);
+      const cKey = `${openingName}|${prefixMoves.slice(0, 4).join(' ')}`;
+      const cMap = openingByColor[userColor];
+      const prevC = cMap.get(cKey) ?? { name: openingName, moves: prefixMoves, games: 0, wins: 0 };
+      prevC.games += 1;
+      if (userResult === 'win') prevC.wins += 1;
+      cMap.set(cKey, prevC);
+
+      storedGames.push({
+        id: game.url.split('/').pop() || `${game.end_time}-${tc}`,
+        url: game.url,
+        endTime: Number(game.end_time ?? 0),
+        timeClass: tc,
+        timeControl: game.time_control || tc,
+        userColor,
+        userRating: userIsWhite ? whiteRating : blackRating,
+        opponentName: userIsWhite ? game.black?.username || 'Gegner' : game.white?.username || 'Gegner',
+        opponentRating: userIsWhite ? blackRating : whiteRating,
+        result: userResult,
+        termination: getTerminationLabel(
+          userIsWhite ? game.black?.result : game.white?.result,
+          userIsWhite ? game.white?.result : game.black?.result
+        ),
+        eco,
+        openingName,
+        moves: playedSan,
+      });
     }
   }
 
@@ -188,22 +298,21 @@ export async function importChessComUserGames(
     throw new Error('Es konnten keine passenden Standard-Schachpartien ausgewertet werden.');
   }
 
-  onProgress?.(`Speichere ${totalGamesImported} Partien offline in IndexedDB...`);
-  await mergeIntoUserBook(userBook);
+  storedGames.sort((a, b) => b.endTime - a.endTime);
 
   const stats = await statsPromise;
-  const topOpenings = Array.from(openingMap.entries())
-    .map(([name, s]) => ({
-      name,
-      games: s.games,
-      winRate: Math.round((s.wins / Math.max(1, s.games)) * 100),
-    }))
-    .sort((a, b) => b.games - a.games)
-    .slice(0, 6);
-
-  const commonOpponentReplies = Array.from(replyMap.values())
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 6);
+  const recordsByTimeClass: UserChessComProfile['recordsByTimeClass'] = {};
+  for (const tc of TIME_CLASSES) {
+    const s = stats?.[`chess_${tc}`];
+    if (s?.last?.rating) {
+      recordsByTimeClass[tc] = {
+        rating: s.last.rating,
+        win: s.record?.win ?? 0,
+        loss: s.record?.loss ?? 0,
+        draw: s.record?.draw ?? 0,
+      };
+    }
+  }
 
   const profile: UserChessComProfile = {
     username: username.trim(),
@@ -212,22 +321,66 @@ export async function importChessComUserGames(
     lastSyncIso: new Date().toISOString(),
     rapidRating: stats?.chess_rapid?.last?.rating,
     blitzRating: stats?.chess_blitz?.last?.rating,
+    bulletRating: stats?.chess_bullet?.last?.rating,
     dailyRating: stats?.chess_daily?.last?.rating,
     winCount,
     drawCount,
     lossCount,
-    topOpenings,
-    commonOpponentReplies,
+    recordsByTimeClass,
+    topOpenings: Array.from(openingMap.entries())
+      .map(([name, s]) => ({ name, games: s.games, winRate: Math.round((s.wins / Math.max(1, s.games)) * 100) }))
+      .sort((a, b) => b.games - a.games)
+      .slice(0, 8),
+    topOpeningsByColor: {
+      w: Array.from(openingByColor.w.values())
+        .map((s) => ({ name: s.name, moves: s.moves, games: s.games, winRate: Math.round((s.wins / Math.max(1, s.games)) * 100) }))
+        .sort((a, b) => b.games - a.games)
+        .slice(0, 6),
+      b: Array.from(openingByColor.b.values())
+        .map((s) => ({ name: s.name, moves: s.moves, games: s.games, winRate: Math.round((s.wins / Math.max(1, s.games)) * 100) }))
+        .sort((a, b) => b.games - a.games)
+        .slice(0, 6),
+    },
+    commonOpponentReplies: Array.from(replyMap.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8),
   };
 
-  await saveUserProfile(profile);
+  onProgress?.(`Speichere ${totalGamesImported} Partien offline in IndexedDB…`);
+  await saveFullUserDataset({
+    bookByTimeClass,
+    ownMovesByTimeClass,
+    games: storedGames.slice(0, 180),
+    profile,
+    mergeWithExistingGames,
+  });
+
   return profile;
+}
+
+/**
+ * Quietly checks if the active user's local data is older than 12 hours while online,
+ * and pulls the most recent 2 months in the background without blocking the UI.
+ */
+export async function syncDefaultUserIfStale(username = 'Umberto1896'): Promise<UserChessComProfile | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+  const current = await loadUserProfile();
+  const targetUser = current?.username || username;
+  const lastSyncMs = current?.lastSyncIso ? Date.parse(current.lastSyncIso) : 0;
+  const twelveHoursMs = 12 * 60 * 60 * 1000;
+  if (Date.now() - lastSyncMs < twelveHoursMs) return null;
+
+  try {
+    return await importChessComUserGames(targetUser, 6, undefined, true);
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchAdditionalChessComSample(
   onProgress?: (msg: string) => void
 ): Promise<{ gamesAdded: number; playersLoaded: number }> {
-  onProgress?.('Suche aktive Spieler in der Chess.com PubAPI...');
+  onProgress?.('Suche aktive Spieler in der Chess.com PubAPI…');
   const res = await fetch('https://api.chess.com/pub/club/chess-com-beta/members');
   if (!res.ok) {
     throw new Error('Chess.com API aktuell nicht erreichbar.');
@@ -238,7 +391,6 @@ export async function fetchAdditionalChessComSample(
     throw new Error('Keine Spielerliste erhalten.');
   }
 
-  // Pick 5 random members
   const picked: string[] = [];
   const used = new Set<number>();
   while (picked.length < Math.min(5, members.length)) {
@@ -255,7 +407,7 @@ export async function fetchAdditionalChessComSample(
 
   for (let i = 0; i < picked.length; i++) {
     const name = picked[i];
-    onProgress?.(`Lade Partien von ${name} (${i + 1}/${picked.length})...`);
+    onProgress?.(`Lade Partien von ${name} (${i + 1}/${picked.length})…`);
     try {
       const gRes = await fetch(
         `https://api.chess.com/pub/player/${encodeURIComponent(name.toLowerCase())}/games/2026/12`
@@ -275,14 +427,14 @@ export async function fetchAdditionalChessComSample(
         if (tokens.length < 2) continue;
 
         const chess = new Chess();
-        for (let ply = 0; ply < Math.min(tokens.length, MAX_PLIES); ply++) {
+        for (let ply = 0; ply < Math.min(tokens.length, MAX_BOOK_PLIES); ply++) {
           const moverRating = chess.turn() === 'w' ? wr : br;
           const bucket = String(getEloBucketForRating(moverRating));
           const normFen = normalizeFen(chess.fen());
           try {
             const mv = chess.move(tokens[ply]);
             if (!mv) break;
-            addMove(book, normFen, bucket, mv.san, outcome);
+            addBookMove(book, normFen, bucket, mv.san, outcome);
           } catch {
             break;
           }
@@ -295,7 +447,7 @@ export async function fetchAdditionalChessComSample(
   }
 
   if (gamesAdded > 0) {
-    await mergeIntoUserBook(book);
+    await mergeIntoGeneralExtraBook(book);
     await addExtraSampleGames(gamesAdded);
   }
   return { gamesAdded, playersLoaded };

@@ -4,6 +4,14 @@ export type EloBucket = 400 | 600 | 800 | 1000 | 1200 | 1400 | 1600;
 
 export const ELO_BUCKETS: EloBucket[] = [400, 600, 800, 1000, 1200, 1400, 1600];
 
+export type TimeClass = 'rapid' | 'blitz' | 'bullet' | 'daily';
+
+export type TimeControlFilter = TimeClass | 'all';
+
+export type DataSourceMode = 'mine_only' | 'weighted_mix' | 'general_only';
+
+export type TrainingMode = 'repertoire' | 'replay';
+
 export type MoveClassification =
   | 'brilliant'
   | 'great'
@@ -21,7 +29,7 @@ export type BoardTheme = 'classic-green' | 'tournament-brown' | 'ice-blue';
 
 export type BotReplyMode = 'weighted' | 'most_common' | 'varied';
 
-export type ActiveView = 'train' | 'openings' | 'explorer' | 'import';
+export type ActiveView = 'train' | 'mygames' | 'openings' | 'explorer' | 'import';
 
 export interface BookMoveRaw {
   m: string; // SAN
@@ -43,15 +51,31 @@ export interface BookMoveStat {
   frequencyPct: number;
   moverWinRate: number; // 0..100
   moverScore: number; // 0..100 (win + 0.5*draw)
-  source: 'chesscom' | 'user' | 'curated';
+  source: 'chesscom' | 'user' | 'mix' | 'curated';
+}
+
+export interface DatabaseQueryOptions {
+  dataSourceMode?: DataSourceMode;
+  timeControl?: TimeControlFilter;
+  personalWeightBoost?: number;
+}
+
+export interface PersonalMoveStat {
+  san: string;
+  games: number;
+  winRate: number; // 0..100
 }
 
 export interface PositionBookResult {
   moves: BookMoveStat[];
   totalGames: number;
+  personalGames: number;
+  generalGames: number;
+  personalWeightPct: number; // 0..100
   sourceLabel: string;
   isChessComReal: boolean;
   blendedFromNeighbors: boolean;
+  modeUsed: DataSourceMode;
 }
 
 export interface EngineLine {
@@ -84,7 +108,7 @@ export interface PracticalRecommendation {
   moverWinRate: number; // 0..100
   smoothedScore: number; // 0..1
   frequencyPct: number;
-  source: 'chesscom' | 'user' | 'curated';
+  source: 'chesscom' | 'user' | 'mix' | 'curated';
   reason: string;
   opponentCommonTrapReply?: string;
   expectedReplies: BookMoveStat[];
@@ -123,6 +147,8 @@ export interface MoveFeedback {
   userPlayedBestTheoretical: boolean;
   retryRecommended: boolean;
   openingNote?: string;
+  personalStatHere?: PersonalMoveStat[];
+  originalGameMoveSan?: string;
 }
 
 export interface BotProfile {
@@ -142,7 +168,7 @@ export interface BotMoveDecision {
   from: string;
   to: string;
   promotion?: string;
-  source: 'chesscom-book' | 'user-book' | 'curated-book' | 'engine-humanized';
+  source: 'chesscom-book' | 'user-book' | 'mix-book' | 'curated-book' | 'engine-humanized' | 'replay-game';
   frequencyPct?: number;
   gamesInDb?: number;
   note: string;
@@ -188,6 +214,33 @@ export interface BoardArrow {
   label?: string;
 }
 
+export interface StoredUserGame {
+  id: string;
+  url: string;
+  endTime: number; // unix sec
+  timeClass: TimeClass;
+  timeControl: string;
+  userColor: Color;
+  userRating: number;
+  opponentName: string;
+  opponentRating: number;
+  result: 'win' | 'draw' | 'loss';
+  termination: string;
+  eco: string;
+  openingName: string;
+  moves: string[];
+}
+
+export type UserBookByTimeClass = Record<
+  TimeControlFilter,
+  Record<string, Record<string, BookMoveRaw[]>>
+>;
+
+export type UserOwnMovesByTimeClass = Record<
+  TimeControlFilter,
+  Record<string, BookMoveRaw[]>
+>;
+
 export interface UserChessComProfile {
   username: string;
   totalGamesImported: number;
@@ -195,12 +248,28 @@ export interface UserChessComProfile {
   lastSyncIso: string;
   rapidRating?: number;
   blitzRating?: number;
+  bulletRating?: number;
   dailyRating?: number;
   winCount: number;
   drawCount: number;
   lossCount: number;
+  recordsByTimeClass?: Partial<
+    Record<TimeClass, { win: number; loss: number; draw: number; rating: number }>
+  >;
   topOpenings: Array<{ name: string; games: number; winRate: number }>;
+  topOpeningsByColor?: {
+    w: Array<{ name: string; moves: string[]; games: number; winRate: number }>;
+    b: Array<{ name: string; moves: string[]; games: number; winRate: number }>;
+  };
   commonOpponentReplies: Array<{ positionLabel: string; replySan: string; count: number }>;
+}
+
+export interface UserSeedBundle {
+  profile: UserChessComProfile;
+  countsByTimeClass: Partial<Record<TimeClass, number>>;
+  bookByTimeClass: UserBookByTimeClass;
+  userOwnMoves: UserOwnMovesByTimeClass;
+  games: StoredUserGame[];
 }
 
 export interface TrainingStats {
@@ -218,6 +287,9 @@ export interface AppSettings {
   soundEnabled: boolean;
   autoCoach: boolean;
   analysisDepth: 10 | 13;
+  dataSourceMode: DataSourceMode;
+  personalWeightBoost: 2 | 3 | 5;
+  timeControl: TimeControlFilter;
 }
 
 export interface ChessComBookBundle {

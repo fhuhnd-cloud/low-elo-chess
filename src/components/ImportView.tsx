@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { fetchAdditionalChessComSample, importChessComUserGames } from '../data/chesscomImport';
 import {
-  clearUserBookData,
   countUserBookPositions,
+  getMemoryCountsByTimeClass,
+  resetToDefaultUmbertoSeed,
 } from '../data/indexedDbStore';
 import { getChessComBundleMeta } from '../data/openingDatabase';
 import type { TrainingStats, UserChessComProfile } from '../types/chess';
@@ -13,7 +14,23 @@ interface ImportViewProps {
   extraSampleGames: number;
   trainingStats: TrainingStats;
   isOfflineReady: boolean;
+  isOnline: boolean;
   onDataChanged: () => Promise<void>;
+}
+
+function formatSyncDate(iso?: string): string {
+  if (!iso) return 'Noch nie';
+  try {
+    return new Intl.DateTimeFormat('de-DE', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(iso));
+  } catch {
+    return iso;
+  }
 }
 
 export function ImportView({
@@ -21,26 +38,38 @@ export function ImportView({
   extraSampleGames,
   trainingStats,
   isOfflineReady,
+  isOnline,
   onDataChanged,
 }: ImportViewProps) {
-  const [username, setUsername] = useState(profile?.username ?? '');
-  const [months, setMonths] = useState(3);
+  const [username, setUsername] = useState(profile?.username ?? 'Umberto1896');
+  const [months, setMonths] = useState(6);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
 
   const meta = getChessComBundleMeta();
-  const userPosCount = countUserBookPositions();
+  const userPosCount = countUserBookPositions('all');
+  const countsByTc = getMemoryCountsByTimeClass();
 
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isOnline) {
+      setErrorMsg('Du bist aktuell offline. Verbinde dich kurz mit dem Internet, um neue Partien zu importieren.');
+      return;
+    }
     setErrorMsg(null);
     setStatusMsg(null);
     setIsLoading(true);
     try {
-      const imported = await importChessComUserGames(username, months, (msg) => setStatusMsg(msg));
+      const sameUser = username.trim().toLowerCase() === (profile?.username ?? '').toLowerCase();
+      const imported = await importChessComUserGames(
+        username,
+        months,
+        (msg) => setStatusMsg(msg),
+        sameUser
+      );
       setStatusMsg(
-        `${imported.totalGamesImported} Partien von „${imported.username}“ wurden lokal gespeichert und sind ab sofort offline verfügbar.`
+        `${imported.totalGamesImported} Partien von „${imported.username}“ wurden aktualisiert und offline gespeichert.`
       );
       await onDataChanged();
     } catch (err) {
@@ -52,6 +81,10 @@ export function ImportView({
   };
 
   const handleLoadMoreSamples = async () => {
+    if (!isOnline) {
+      setErrorMsg('Für das Laden weiterer Chess.com-Partien wird kurz Internet benötigt.');
+      return;
+    }
     setErrorMsg(null);
     setStatusMsg(null);
     setIsLoading(true);
@@ -69,9 +102,10 @@ export function ImportView({
     }
   };
 
-  const handleClearData = async () => {
-    await clearUserBookData();
-    setStatusMsg('Eigene importierte Partien wurden gelöscht. Die mitgelieferte Chess.com-Datenbank bleibt aktiv.');
+  const handleResetSeed = async () => {
+    await resetToDefaultUmbertoSeed();
+    setUsername('Umberto1896');
+    setStatusMsg('Auf die mitgelieferte Umberto1896-Basisdatenbank zurückgesetzt.');
     setErrorMsg(null);
     await onDataChanged();
   };
@@ -94,35 +128,127 @@ export function ImportView({
       <div className="page-header">
         <div>
           <h1 id="import-heading" className="page-title">
-            Chess.com Datenbank & Offline-Import
+            Chess.com Sync & Offline-Datenbank
           </h1>
           <p className="page-subtitle">
-            Alle Daten und Stockfish 19 WASM laufen direkt auf deinem Gerät. Optional kannst du
-            deine eigenen Chess.com-Partien importieren, um gezielt gegen die Antworten deiner
-            echten Gegner zu trainieren.
+            Deine Partien von <strong>Umberto1896</strong> und Stockfish 19 WASM liegen bereits
+            komplett offline auf deinem Gerät. Sobald du online bist, kannst du jederzeit neue
+            Partien nachladen.
           </p>
         </div>
         <span className={`offline-pill ${isOfflineReady ? 'offline-pill--ready' : ''}`}>
-          {isOfflineReady ? '● Offline bereit' : '○ Basis-Cache aktiv'}
+          {isOnline ? '● Online · Sync möglich' : isOfflineReady ? '● Offline bereit' : '● Lokal aktiv'}
         </span>
       </div>
 
       <div className="import-grid">
-        {/* Bundled Database Stats */}
+        {/* Personal Chess.com Account Import */}
         <div className="info-card">
-          <h2 className="card-heading">Gebündelte Chess.com-Datenbank</h2>
+          <h2 className="card-heading">Eigene Partien aktualisieren</h2>
           <p className="card-desc">
-            Aus der öffentlichen Chess.com PubAPI extrahiert und fest in der App gespeichert —
-            funktioniert sofort ohne Internetverbindung.
+            Standardmäßig ist <strong>Umberto1896</strong> hinterlegt (kein Passwort nötig). Letzte
+            Synchronisation: <strong>{formatSyncDate(profile?.lastSyncIso)}</strong>.
+          </p>
+
+          <form onSubmit={handleImportSubmit} className="import-form">
+            <div className="form-field">
+              <label htmlFor="chesscom-username" className="setting-label">
+                Chess.com-Benutzername
+              </label>
+              <input
+                id="chesscom-username"
+                type="text"
+                className="text-input"
+                placeholder="Umberto1896"
+                autoComplete="username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="form-field">
+              <label htmlFor="import-months" className="setting-label">
+                Zeitraum
+              </label>
+              <select
+                id="import-months"
+                className="setting-select"
+                value={months}
+                onChange={(e) => setMonths(Number(e.target.value))}
+              >
+                <option value={2}>Letzte 2 Monate (schnell)</option>
+                <option value={6}>Letzte 6 Monate (empfohlen)</option>
+                <option value={12}>Letzte 12 Monate</option>
+              </select>
+            </div>
+
+            <button type="submit" className="btn-primary" disabled={isLoading}>
+              {isLoading ? 'Lade Daten…' : '↻ Partien synchronisieren & offline speichern'}
+            </button>
+          </form>
+
+          {statusMsg && (
+            <p className="feedback-banner feedback-banner--ok" role="status">
+              {statusMsg}
+            </p>
+          )}
+          {errorMsg && (
+            <p className="feedback-banner feedback-banner--err" role="alert">
+              {errorMsg}
+            </p>
+          )}
+
+          {profile && (
+            <div className="profile-summary">
+              <h3 className="profile-summary__title">
+                Aktiv: {profile.username} ({profile.totalGamesImported} ausgewertet)
+              </h3>
+              <p className="profile-summary__meta">
+                Blitz: {profile.blitzRating ?? '—'} · Rapid: {profile.rapidRating ?? '—'} · Bullet:{' '}
+                {profile.bulletRating ?? '—'} · Daily: {profile.dailyRating ?? '—'}
+              </p>
+              <p className="profile-summary__meta">
+                Lokal nachspielbar: {countsByTc.all ?? 0} Partien (Blitz: {countsByTc.blitz ?? 0} ·
+                Bullet: {countsByTc.bullet ?? 0} · Daily: {countsByTc.daily ?? 0} · Rapid:{' '}
+                {countsByTc.rapid ?? 0})
+              </p>
+
+              {profile.topOpenings.length > 0 && (
+                <ul className="mini-stat-list">
+                  {profile.topOpenings.slice(0, 4).map((op) => (
+                    <li key={op.name}>
+                      <span>{op.name}</span>
+                      <span>
+                        {op.games}× · {op.winRate}% Siege
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <button type="button" className="btn-ghost-sm" onClick={handleResetSeed}>
+                Auf Umberto1896-Basisdaten zurücksetzen
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Bundled General Database Stats */}
+        <div className="info-card">
+          <h2 className="card-heading">Allgemeine Chess.com-Datenbank</h2>
+          <p className="card-desc">
+            Dient im Modus <strong>„Mix“</strong> als Ausgleich für kleine eigene Stichproben, oder
+            im Modus <strong>„Allgemein“</strong> als alleinige Vergleichsbasis.
           </p>
 
           <dl className="kpi-row">
             <div className="kpi-box">
-              <dt>Partien</dt>
+              <dt>Allg. Partien</dt>
               <dd>{(meta.totalGames + extraSampleGames).toLocaleString('de-DE')}</dd>
             </div>
             <div className="kpi-box">
-              <dt>Positionen</dt>
+              <dt>Allg. Pos.</dt>
               <dd>{meta.positionCount.toLocaleString('de-DE')}</dd>
             </div>
             <div className="kpi-box">
@@ -154,101 +280,9 @@ export function ImportView({
               disabled={isLoading}
               onClick={handleLoadMoreSamples}
             >
-              Weitere Chess.com-Partien laden
+              Weitere allgemeine Partien laden
             </button>
           </div>
-        </div>
-
-        {/* Personal Chess.com Account Import */}
-        <div className="info-card">
-          <h2 className="card-heading">Eigene Chess.com-Partien importieren</h2>
-          <p className="card-desc">
-            Gib deinen öffentlichen Chess.com-Benutzernamen ein (kein Passwort nötig). Deine
-            letzten Monate werden ausgewertet und lokal in IndexedDB gespeichert.
-          </p>
-
-          <form onSubmit={handleImportSubmit} className="import-form">
-            <div className="form-field">
-              <label htmlFor="chesscom-username" className="setting-label">
-                Chess.com-Benutzername
-              </label>
-              <input
-                id="chesscom-username"
-                type="text"
-                className="text-input"
-                placeholder="z. B. hikaru oder dein Name"
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                required
-              />
-            </div>
-
-            <div className="form-field">
-              <label htmlFor="import-months" className="setting-label">
-                Zeitraum
-              </label>
-              <select
-                id="import-months"
-                className="setting-select"
-                value={months}
-                onChange={(e) => setMonths(Number(e.target.value))}
-              >
-                <option value={1}>Letzter Monat</option>
-                <option value={3}>Letzte 3 Monate (empfohlen)</option>
-                <option value={6}>Letzte 6 Monate</option>
-              </select>
-            </div>
-
-            <button type="submit" className="btn-primary" disabled={isLoading}>
-              {isLoading ? 'Lade Daten…' : 'Partien importieren & offline speichern'}
-            </button>
-          </form>
-
-          {statusMsg && (
-            <p className="feedback-banner feedback-banner--ok" role="status">
-              {statusMsg}
-            </p>
-          )}
-          {errorMsg && (
-            <p className="feedback-banner feedback-banner--err" role="alert">
-              {errorMsg}
-            </p>
-          )}
-
-          {profile && (
-            <div className="profile-summary">
-              <h3 className="profile-summary__title">
-                Synchronisiert: {profile.username} ({profile.totalGamesImported} Partien)
-              </h3>
-              <p className="profile-summary__meta">
-                Siege: {profile.winCount} · Remis: {profile.drawCount} · Niederlagen: {profile.lossCount}
-                {profile.rapidRating ? ` · Rapid: ${profile.rapidRating}` : ''}
-                {profile.blitzRating ? ` · Blitz: ${profile.blitzRating}` : ''}
-              </p>
-
-              {profile.topOpenings.length > 0 && (
-                <ul className="mini-stat-list">
-                  {profile.topOpenings.slice(0, 4).map((op) => (
-                    <li key={op.name}>
-                      <span>{op.name}</span>
-                      <span>
-                        {op.games}× · {op.winRate}% Siege
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-
-              <button
-                type="button"
-                className="btn-ghost-sm"
-                onClick={handleClearData}
-              >
-                Importierte Daten löschen
-              </button>
-            </div>
-          )}
         </div>
 
         {/* Local Progress Summary */}
@@ -256,7 +290,7 @@ export function ImportView({
           <h2 className="card-heading">Dein lokaler Trainingsfortschritt</h2>
           <dl className="kpi-row">
             <div className="kpi-box">
-              <dt>Partien</dt>
+              <dt>Trainingspartien</dt>
               <dd>{trainingStats.gamesPlayed}</dd>
             </div>
             <div className="kpi-box">

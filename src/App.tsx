@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type PieceSymbol } from 'chess.js';
+import { formatFigurineSan } from './coach/boardAnalyzer';
 import { buildMoveFeedback } from './coach/moveCoach';
 import { computeGameAccuracy, formatEvalLabel } from './coach/moveClassifier';
 import { BotAvatar } from './components/BotAvatar';
@@ -8,11 +9,15 @@ import { CoachPanel } from './components/CoachPanel';
 import { EvalBar } from './components/EvalBar';
 import { ExplorerView } from './components/ExplorerView';
 import { ImportView } from './components/ImportView';
+import { MyGamesView } from './components/MyGamesView';
 import { OpeningsView } from './components/OpeningsView';
 import { SettingsDialog } from './components/SettingsDialog';
 import { BOT_PROFILES, getBotProfile } from './data/botProfiles';
+import { syncDefaultUserIfStale } from './data/chesscomImport';
 import { OPENINGS_CATALOG, detectOpeningName } from './data/curatedOpenings';
 import {
+  getMemoryStoredGames,
+  getSeedProfile,
   loadExtraSampleGames,
   loadTrainingStats,
   loadUserBook,
@@ -20,7 +25,12 @@ import {
   recordMoveClassification,
   recordSessionComplete,
 } from './data/indexedDbStore';
-import { getMovesForPosition } from './data/openingDatabase';
+import {
+  getEloBucketForRating,
+  getMovesForPosition,
+  getRecommendedEloForTimeControl,
+  getTimeControlLabel,
+} from './data/openingDatabase';
 import { chooseBotMove } from './engine/eloBot';
 import { getStockfishEngine } from './engine/stockfish';
 import type {
@@ -28,17 +38,22 @@ import type {
   AppSettings,
   BoardArrow,
   Color,
+  DataSourceMode,
+  DatabaseQueryOptions,
   EloBucket,
   MoveFeedback,
   MoveHistoryEntry,
   OpeningPreset,
+  StoredUserGame,
+  TimeClass,
+  TimeControlFilter,
   TrainingStats,
   UserChessComProfile,
 } from './types/chess';
 import { playFeedbackChime, playMoveSound } from './utils/soundEffects';
 
 const START_FEN = new Chess().fen();
-const SETTINGS_KEY = 'lowelo-chess-settings-v1';
+const SETTINGS_KEY = 'lowelo-chess-settings-v2';
 
 const DEFAULT_SETTINGS: AppSettings = {
   boardTheme: 'classic-green',
@@ -47,6 +62,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   soundEnabled: true,
   autoCoach: true,
   analysisDepth: 10,
+  dataSourceMode: 'weighted_mix',
+  personalWeightBoost: 3,
+  timeControl: 'blitz',
 };
 
 function loadInitialSettings(): AppSettings {
@@ -59,6 +77,12 @@ function loadInitialSettings(): AppSettings {
   }
 }
 
+interface ActiveReplaySession {
+  game: StoredUserGame;
+  mode: 'step' | 'view';
+  deviatedAtPly: number | null;
+}
+
 export function App() {
   const [activeView, setActiveView] = useState<ActiveView>('train');
   const [settings, setSettings] = useState<AppSettings>(loadInitialSettings);
@@ -66,8 +90,11 @@ export function App() {
 
   const [playerColor, setPlayerColor] = useState<Color>('w');
   const [orientation, setOrientation] = useState<Color>('w');
-  const [botElo, setBotElo] = useState<EloBucket>(600);
+  const [botElo, setBotElo] = useState<EloBucket>(() =>
+    getRecommendedEloForTimeControl(getSeedProfile(), loadInitialSettings().timeControl)
+  );
   const [activeOpeningId, setActiveOpeningId] = useState<string>('');
+  const [activeReplay, setActiveReplay] = useState<ActiveReplaySession | null>(null);
 
   // Game & analysis state
   const [startFen, setStartFen] = useState<string>(START_FEN);
@@ -80,8 +107,9 @@ export function App() {
   const [hoverArrow, setHoverArrow] = useState<BoardArrow | null>(null);
   const [announcement, setAnnouncement] = useState<string>('');
 
-  // Offline persistence state
-  const [userProfile, setUserProfile] = useState<UserChessComProfile | null>(null);
+  // Offline & Umberto1896 persistence state
+  const [userProfile, setUserProfile] = useState<UserChessComProfile | null>(() => getSeedProfile());
+  const [storedGames, setStoredGames] = useState<StoredUserGame[]>(() => getMemoryStoredGames());
   const [extraSampleGames, setExtraSampleGames] = useState(0);
   const [trainingStats, setTrainingStats] = useState<TrainingStats>({
     gamesPlayed: 0,
@@ -91,7 +119,10 @@ export function App() {
     practicedOpenings: {},
   });
   const [isOfflineReady, setIsOfflineReady] = useState(false);
-  const [, setBookVersion] = useState(0);
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [bookVersion, setBookVersion] = useState(0);
 
   const sessionIdRef = useRef(0);
   const historyRef = useRef<MoveHistoryEntry[]>([]);
@@ -102,7 +133,6 @@ export function App() {
     historyRef.current = history;
   }, [history]);
 
-  // Save settings
   useEffect(() => {
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -111,7 +141,17 @@ export function App() {
     }
   }, [settings]);
 
-  // Initialize IndexedDB, Stockfish 19 WASM, and Service Worker status
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
   const refreshOfflineData = useCallback(async () => {
     await loadUserBook();
     const [profile, extra, stats] = await Promise.all([
@@ -120,13 +160,23 @@ export function App() {
       loadTrainingStats(),
     ]);
     setUserProfile(profile);
+    setStoredGames(getMemoryStoredGames());
     setExtraSampleGames(extra);
     setTrainingStats(stats);
     setBookVersion((v) => v + 1);
   }, []);
 
   useEffect(() => {
-    refreshOfflineData();
+    refreshOfflineData().then(() => {
+      // Quietly refresh Umberto1896's games in the background when online and data > 12h old
+      syncDefaultUserIfStale('Umberto1896').then((updated) => {
+        if (updated) {
+          refreshOfflineData();
+          setAnnouncement(`Neue Partien für ${updated.username} synchronisiert.`);
+        }
+      });
+    });
+
     engineRef.current.init().then((ok) => {
       setEngineStatus(ok ? 'ready' : 'fallback');
     });
@@ -138,6 +188,15 @@ export function App() {
     }
   }, [refreshOfflineData]);
 
+  const dbOptions = useMemo<DatabaseQueryOptions>(
+    () => ({
+      dataSourceMode: settings.dataSourceMode,
+      timeControl: settings.timeControl,
+      personalWeightBoost: settings.personalWeightBoost,
+    }),
+    [settings.dataSourceMode, settings.timeControl, settings.personalWeightBoost]
+  );
+
   const activeBot = useMemo(() => getBotProfile(botElo), [botElo]);
 
   const currentFen = useMemo(() => {
@@ -147,7 +206,6 @@ export function App() {
 
   const currentChess = useMemo(() => new Chess(currentFen), [currentFen]);
   const currentTurn = currentChess.turn();
-
   const isLatestPosition = viewPly === history.length;
 
   const gameOverMessage = useMemo(() => {
@@ -155,7 +213,9 @@ export function App() {
     if (currentChess.isCheckmate()) {
       const winner = currentChess.turn() === 'w' ? 'Schwarz' : 'Weiß';
       const userWon = (currentChess.turn() === 'w' ? 'b' : 'w') === playerColor;
-      return userWon ? `Schachmatt! Du hast gegen ${activeBot.name} gewonnen.` : `Schachmatt — ${winner} gewinnt.`;
+      return userWon
+        ? `Schachmatt! Du hast gegen ${activeBot.name} gewonnen.`
+        : `Schachmatt — ${winner} gewinnt.`;
     }
     if (currentChess.isStalemate()) return 'Unentschieden durch Patt.';
     return 'Unentschieden.';
@@ -165,10 +225,13 @@ export function App() {
   const activeFeedback: MoveFeedback | null = activeEntry?.feedback ?? null;
 
   const currentOpeningName = useMemo(() => {
+    if (activeReplay && activeReplay.deviatedAtPly === null) {
+      return `${activeReplay.game.eco ? activeReplay.game.eco + ' · ' : ''}${activeReplay.game.openingName}`;
+    }
     const sanList = history.slice(0, viewPly).map((h) => h.san);
     const detected = detectOpeningName(sanList);
     return detected ? `${detected.eco} · ${detected.name}` : null;
-  }, [history, viewPly]);
+  }, [activeReplay, history, viewPly]);
 
   const accuracy = useMemo(() => {
     const losses = history
@@ -178,12 +241,11 @@ export function App() {
     return computeGameAccuracy(losses);
   }, [history]);
 
-  // Explorer data for current position on board
   const explorerBook = useMemo(() => {
-    return getMovesForPosition(currentFen, botElo);
-  }, [currentFen, botElo]);
+    void bookVersion;
+    return getMovesForPosition(currentFen, botElo, dbOptions);
+  }, [currentFen, botElo, dbOptions, bookVersion]);
 
-  // Compute arrows to display on board
   const boardArrows = useMemo<BoardArrow[]>(() => {
     const out: BoardArrow[] = [];
     if (hoverArrow) {
@@ -223,26 +285,68 @@ export function App() {
     return { cp: 20, mate: null };
   }, [activeEntry]);
 
-  const lastMoveHighlight = activeEntry
-    ? { from: activeEntry.from, to: activeEntry.to }
-    : null;
-
+  const lastMoveHighlight = activeEntry ? { from: activeEntry.from, to: activeEntry.to } : null;
   const lastMoveBadge =
     activeEntry && activeEntry.isUserMove && activeEntry.classification
       ? { square: activeEntry.to, classification: activeEntry.classification }
       : null;
 
-  // Bot move runner
+  // Bot reply runner (supports replay original move OR Elo+balance DB OR excludeSan alternative)
   const triggerBotReply = useCallback(
-    async (fen: string, session: number, targetElo: EloBucket, baseHistory: MoveHistoryEntry[]) => {
+    async (
+      fen: string,
+      session: number,
+      targetElo: EloBucket,
+      baseHistory: MoveHistoryEntry[],
+      opts?: {
+        replaySession?: ActiveReplaySession | null;
+        excludeSan?: string;
+      }
+    ) => {
       const check = new Chess(fen);
       if (check.isGameOver()) return;
 
       setIsBotThinking(true);
-      await new Promise((r) => setTimeout(r, 260));
+      await new Promise((r) => setTimeout(r, 240));
       if (sessionIdRef.current !== session) return;
 
-      const decision = await chooseBotMove(fen, targetElo, settings.botReplyMode, engineRef.current);
+      let decision = null;
+      const replay = opts?.replaySession;
+      const nextPlyIndex = baseHistory.length; // 0-indexed index inside game.moves
+
+      if (
+        replay &&
+        replay.mode === 'step' &&
+        replay.deviatedAtPly === null &&
+        !opts?.excludeSan &&
+        nextPlyIndex < replay.game.moves.length
+      ) {
+        const origSan = replay.game.moves[nextPlyIndex];
+        const legal = check.moves({ verbose: true }).find((m) => m.san === origSan);
+        if (legal) {
+          decision = {
+            uci: `${legal.from}${legal.to}${legal.promotion ?? ''}`,
+            san: legal.san,
+            from: legal.from,
+            to: legal.to,
+            promotion: legal.promotion,
+            source: 'replay-game' as const,
+            note: `Antwort von ${replay.game.opponentName} (${replay.game.opponentRating}) in deiner Originalpartie.`,
+          };
+        }
+      }
+
+      if (!decision) {
+        decision = await chooseBotMove(
+          fen,
+          targetElo,
+          settings.botReplyMode,
+          engineRef.current,
+          dbOptions,
+          opts?.excludeSan
+        );
+      }
+
       if (sessionIdRef.current !== session || !decision) {
         setIsBotThinking(false);
         return;
@@ -262,7 +366,10 @@ export function App() {
       }
 
       const fenAfter = nextChess.fen();
-      const quickEval = await engineRef.current.evaluateAfterMove(fenAfter, Math.min(9, settings.analysisDepth));
+      const quickEval = await engineRef.current.evaluateAfterMove(
+        fenAfter,
+        Math.min(9, settings.analysisDepth)
+      );
       if (sessionIdRef.current !== session) return;
 
       if (nextChess.isGameOver()) playMoveSound('gameover', settings.soundEnabled);
@@ -291,19 +398,22 @@ export function App() {
       setHistory(nextHist);
       setViewPly(nextHist.length);
       setIsBotThinking(false);
-      setAnnouncement(`${activeBot.name} spielt ${mv.san}.`);
+      setAnnouncement(`Gegner spielt ${mv.san}.`);
 
       if (nextChess.isGameOver() && !sessionRecordedRef.current) {
         sessionRecordedRef.current = true;
-        const losses = nextHist.filter((h) => h.isUserMove && h.feedback).map((h) => h.feedback!.epLoss);
-        const acc = computeGameAccuracy(losses);
-        recordSessionComplete(acc, activeOpeningId || undefined).then(setTrainingStats);
+        const losses = nextHist
+          .filter((h) => h.isUserMove && h.feedback)
+          .map((h) => h.feedback!.epLoss);
+        recordSessionComplete(computeGameAccuracy(losses), activeOpeningId || undefined).then(
+          setTrainingStats
+        );
       }
     },
-    [settings.botReplyMode, settings.analysisDepth, settings.soundEnabled, activeBot.name, activeOpeningId]
+    [settings.botReplyMode, settings.analysisDepth, settings.soundEnabled, dbOptions, activeOpeningId]
   );
 
-  // Start a fresh game (optionally from a custom opening move list or position)
+  // Start a fresh training game (from scratch, opening preset, or custom FEN)
   const startNewGame = useCallback(
     (opts?: {
       color?: Color;
@@ -318,6 +428,7 @@ export function App() {
       const session = ++sessionIdRef.current;
       sessionRecordedRef.current = false;
 
+      setActiveReplay(null);
       setPlayerColor(nextColor);
       setOrientation(nextColor);
       setBotElo(nextElo);
@@ -365,19 +476,117 @@ export function App() {
       setViewPly(builtHistory.length);
       setActiveView('train');
 
-      // If it is the bot's turn right away, let the bot make the move
       if (chess.turn() !== nextColor && !chess.isGameOver()) {
-        triggerBotReply(chess.fen(), session, nextElo, builtHistory);
+        triggerBotReply(chess.fen(), session, nextElo, builtHistory, { replaySession: null });
       }
     },
     [playerColor, botElo, triggerBotReply]
   );
 
-  // User move handler
+  // Start replay of one of Umberto1896's stored games
+  const startReplayGame = useCallback(
+    (game: StoredUserGame, mode: 'step' | 'view') => {
+      const session = ++sessionIdRef.current;
+      sessionRecordedRef.current = false;
+
+      const targetElo = getEloBucketForRating(game.opponentRating);
+      const replaySession: ActiveReplaySession = {
+        game,
+        mode,
+        deviatedAtPly: null,
+      };
+
+      setActiveReplay(replaySession);
+      setSettings((s) => ({ ...s, timeControl: game.timeClass }));
+      setPlayerColor(game.userColor);
+      setOrientation(game.userColor);
+      setBotElo(targetElo);
+      setActiveOpeningId('');
+      setStartFen(START_FEN);
+      setHintArrow(null);
+      setHoverArrow(null);
+      setIsAnalyzing(false);
+      setIsBotThinking(false);
+
+      if (mode === 'view') {
+        const chess = new Chess();
+        const fullHist: MoveHistoryEntry[] = [];
+        for (const san of game.moves) {
+          const fenBefore = chess.fen();
+          let mv;
+          try {
+            mv = chess.move(san);
+          } catch {
+            break;
+          }
+          if (!mv) break;
+          fullHist.push({
+            ply: fullHist.length + 1,
+            san: mv.san,
+            uci: `${mv.from}${mv.to}${mv.promotion ?? ''}`,
+            from: mv.from,
+            to: mv.to,
+            piece: mv.piece,
+            color: mv.color,
+            fenBefore,
+            fenAfter: chess.fen(),
+            isUserMove: mv.color === game.userColor,
+            evalCp: 0,
+            evalMate: null,
+          });
+        }
+        setHistory(fullHist);
+        setViewPly(0);
+        setActiveView('train');
+        setAnnouncement(`Partie gegen ${game.opponentName} geladen. Nutze die Pfeile zum Durchklicken.`);
+        return;
+      }
+
+      // Interactive step-by-step replay from move 1
+      setHistory([]);
+      setViewPly(0);
+      setActiveView('train');
+      if (game.userColor === 'b' && game.moves.length > 0) {
+        triggerBotReply(START_FEN, session, targetElo, [], { replaySession });
+      }
+    },
+    [triggerBotReply]
+  );
+
+  // Branch off from any position in a viewed/replayed game into free Bot training
+  const handleBranchToBot = useCallback(() => {
+    const truncated = historyRef.current.slice(0, viewPly);
+    setHistory(truncated);
+    setActiveReplay(null);
+    setHintArrow(null);
+    setAnnouncement('Du spielst ab dieser Stellung frei gegen den Bot weiter.');
+    const fenNow = viewPly === 0 ? startFen : truncated[truncated.length - 1]?.fenAfter ?? startFen;
+    const check = new Chess(fenNow);
+    if (check.turn() !== playerColor && !check.isGameOver()) {
+      const session = ++sessionIdRef.current;
+      triggerBotReply(fenNow, session, botElo, truncated, { replaySession: null });
+    }
+  }, [viewPly, startFen, playerColor, botElo, triggerBotReply]);
+
+  const handleShowOriginalMove = useCallback(() => {
+    if (!activeReplay) return;
+    const nextIdx = viewPly;
+    const origSan = activeReplay.game.moves[nextIdx];
+    if (!origSan) return;
+    const chess = new Chess(currentFen);
+    const mv = chess.moves({ verbose: true }).find((m) => m.san === origSan);
+    if (mv) {
+      setHintArrow({ from: mv.from, to: mv.to, color: 'preview' });
+      setAnnouncement(`Originalzug war ${origSan}.`);
+    }
+  }, [activeReplay, viewPly, currentFen]);
+
+  // Handle user move on board
   const handleUserMove = useCallback(
     async (from: string, to: string, promotion?: PieceSymbol) => {
-      if (isBotThinking || isAnalyzing || !isLatestPosition) return;
-      if (currentTurn !== playerColor || currentChess.isGameOver()) return;
+      if (isBotThinking || isAnalyzing) return;
+      if (activeReplay?.mode === 'view') return;
+      if (!isLatestPosition || currentTurn !== playerColor || currentChess.isGameOver()) return;
 
       const fenBefore = currentFen;
       const testChess = new Chess(fenBefore);
@@ -393,19 +602,30 @@ export function App() {
       const session = sessionIdRef.current;
       const baseHistory = historyRef.current;
       const ply = baseHistory.length + 1;
-      const previousMoverSquares = baseHistory
-        .filter((h) => h.color === mv.color)
-        .map((h) => h.to);
+      const previousMoverSquares = baseHistory.filter((h) => h.color === mv.color).map((h) => h.to);
       const prevEntry = baseHistory[baseHistory.length - 1];
       const prevMoveWasError = Boolean(
         prevEntry &&
           !prevEntry.isUserMove &&
-          prevEntry.evalCp !== undefined &&
           baseHistory.length >= 2 &&
           (mv.color === 'w'
             ? prevEntry.evalCp - baseHistory[baseHistory.length - 2].evalCp >= 180
             : baseHistory[baseHistory.length - 2].evalCp - prevEntry.evalCp >= 180)
       );
+
+      // Replay original move comparison
+      let nextReplaySession = activeReplay;
+      let originalGameMoveSan: string | undefined;
+      if (activeReplay && activeReplay.mode === 'step' && activeReplay.deviatedAtPly === null) {
+        const idx = baseHistory.length;
+        if (idx < activeReplay.game.moves.length) {
+          originalGameMoveSan = activeReplay.game.moves[idx];
+          if (originalGameMoveSan !== mv.san) {
+            nextReplaySession = { ...activeReplay, deviatedAtPly: ply };
+            setActiveReplay(nextReplaySession);
+          }
+        }
+      }
 
       setHintArrow(null);
       setHoverArrow(null);
@@ -431,12 +651,10 @@ export function App() {
         evalMate: prevEntry?.evalMate ?? null,
       };
 
-      const updatedHist = [...baseHistory, pendingEntry];
-      setHistory(updatedHist);
-      setViewPly(updatedHist.length);
+      setHistory([...baseHistory, pendingEntry]);
+      setViewPly(baseHistory.length + 1);
       setIsAnalyzing(true);
 
-      // Run Stockfish analysis on before-position & after-position
       const engineBefore = await engineRef.current.analyzePosition(fenBefore, {
         depth: settings.analysisDepth,
         multiPv: 3,
@@ -449,7 +667,6 @@ export function App() {
       );
       if (sessionIdRef.current !== session) return;
 
-      // Also check if played move appears inside top MultiPV for extra precision
       const matchingTop = engineBefore.lines.find(
         (l) => l.uci === pendingEntry.uci || l.san === pendingEntry.san
       );
@@ -469,6 +686,8 @@ export function App() {
         refutationLine: afterResult.bestLine,
         prevMoveWasError,
         previousMoverSquares,
+        dbOptions,
+        originalGameMoveSan,
       });
 
       const finalizedEntry: MoveHistoryEntry = {
@@ -490,7 +709,9 @@ export function App() {
       if (testChess.isGameOver()) {
         if (!sessionRecordedRef.current) {
           sessionRecordedRef.current = true;
-          const losses = finalHist.filter((h) => h.isUserMove && h.feedback).map((h) => h.feedback!.epLoss);
+          const losses = finalHist
+            .filter((h) => h.isUserMove && h.feedback)
+            .map((h) => h.feedback!.epLoss);
           recordSessionComplete(computeGameAccuracy(losses), activeOpeningId || undefined).then(
             setTrainingStats
           );
@@ -498,12 +719,12 @@ export function App() {
         return;
       }
 
-      // Trigger Elo bot response
-      triggerBotReply(fenAfter, session, botElo, finalHist);
+      triggerBotReply(fenAfter, session, botElo, finalHist, { replaySession: nextReplaySession });
     },
     [
       isBotThinking,
       isAnalyzing,
+      activeReplay,
       isLatestPosition,
       currentTurn,
       playerColor,
@@ -512,12 +733,37 @@ export function App() {
       botElo,
       settings.soundEnabled,
       settings.analysisDepth,
+      dbOptions,
       triggerBotReply,
       activeOpeningId,
     ]
   );
 
-  // Undo last move pair (or retry blunder immediately)
+  // Ask the bot to replay a DIFFERENT common opponent reply against the user's last move!
+  const handleTryAlternativeReply = useCallback(() => {
+    const hist = historyRef.current;
+    if (hist.length < 2 || isBotThinking || isAnalyzing) return;
+    const lastEntry = hist[hist.length - 1];
+    if (lastEntry.isUserMove) return;
+
+    const excludeSan = lastEntry.san;
+    const baseHist = hist.slice(0, -1);
+    const fenAfterUser = baseHist[baseHist.length - 1].fenAfter;
+    const session = ++sessionIdRef.current;
+
+    if (activeReplay) {
+      setActiveReplay({ ...activeReplay, deviatedAtPly: baseHist.length });
+    }
+    setHistory(baseHist);
+    setViewPly(baseHist.length);
+    setHintArrow(null);
+
+    triggerBotReply(fenAfterUser, session, botElo, baseHist, {
+      replaySession: null,
+      excludeSan,
+    });
+  }, [isBotThinking, isAnalyzing, activeReplay, botElo, triggerBotReply]);
+
   const handleRetryOrUndo = useCallback(() => {
     ++sessionIdRef.current;
     setIsAnalyzing(false);
@@ -528,46 +774,36 @@ export function App() {
     setHistory((prev) => {
       if (prev.length === 0) return prev;
       let cut = prev.length - 1;
-      if (!prev[cut].isUserMove && cut >= 1) {
-        cut -= 1;
-      }
+      if (!prev[cut].isUserMove && cut >= 1) cut -= 1;
       const next = prev.slice(0, cut);
       setViewPly(next.length);
+      if (activeReplay && activeReplay.deviatedAtPly !== null && next.length < activeReplay.deviatedAtPly) {
+        setActiveReplay({ ...activeReplay, deviatedAtPly: null });
+      }
       return next;
     });
-  }, []);
+  }, [activeReplay]);
 
   const handleShowHint = useCallback(async () => {
     if (isBotThinking) return;
-    const book = getMovesForPosition(currentFen, botElo);
+    const book = getMovesForPosition(currentFen, botElo, dbOptions);
     if (book.moves.length > 0) {
-      setHintArrow({
-        from: book.moves[0].from,
-        to: book.moves[0].to,
-        color: 'practical',
-      });
-      setAnnouncement(
-        `Praxis-Tipp gegen ${botElo} Elo: ${book.moves[0].san} (${book.moves[0].frequencyPct}% gespielt).`
-      );
+      setHintArrow({ from: book.moves[0].from, to: book.moves[0].to, color: 'practical' });
+      setAnnouncement(`Praxis-Tipp gegen ${botElo} Elo: ${book.moves[0].san} (${book.moves[0].frequencyPct}% gespielt).`);
       return;
     }
     const analysis = await engineRef.current.analyzePosition(currentFen, { depth: 10, multiPv: 1 });
     if (analysis.lines[0]) {
-      setHintArrow({
-        from: analysis.lines[0].from,
-        to: analysis.lines[0].to,
-        color: 'theoretical',
-      });
+      setHintArrow({ from: analysis.lines[0].from, to: analysis.lines[0].to, color: 'theoretical' });
       setAnnouncement(`Engine-Tipp: ${analysis.lines[0].san}`);
     }
-  }, [currentFen, botElo, isBotThinking]);
+  }, [currentFen, botElo, dbOptions, isBotThinking]);
 
   const handleStartOpeningPreset = useCallback(
     (opening: OpeningPreset) => {
-      // Replay up to the position where the player makes an instructive choice
       const sliceLen =
         opening.moves.length > 2
-          ? opening.moves[opening.moves.length - 1] && opening.color === 'w'
+          ? opening.color === 'w'
             ? opening.moves.length % 2 === 1
               ? opening.moves.length - 1
               : opening.moves.length
@@ -575,7 +811,6 @@ export function App() {
             ? opening.moves.length - 1
             : opening.moves.length
           : 0;
-
       startNewGame({
         color: opening.color,
         elo: botElo,
@@ -586,13 +821,18 @@ export function App() {
     [botElo, startNewGame]
   );
 
-  // Keyboard shortcuts in training view
+  const handleSelectTimeControl = (tc: TimeControlFilter) => {
+    setSettings((s) => ({ ...s, timeControl: tc }));
+    const nextElo = getRecommendedEloForTimeControl(userProfile, tc);
+    setBotElo(nextElo);
+    setAnnouncement(`Spieldauer ${getTimeControlLabel(tc)} gewählt — Bot angepasst auf ${nextElo} Elo.`);
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (settingsOpen || activeView !== 'train') return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         setViewPly((p) => Math.max(0, p - 1));
@@ -613,29 +853,89 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [settingsOpen, activeView]);
 
-  const userBarLabel = userProfile?.username ?? 'Du';
-  const isBoardInteractive = isLatestPosition && !isBotThinking && !isAnalyzing && currentTurn === playerColor && !currentChess.isGameOver();
+  const userBarLabel = userProfile?.username ?? 'Umberto1896';
+  const isBoardInteractive =
+    activeReplay?.mode !== 'view' &&
+    isLatestPosition &&
+    !isBotThinking &&
+    !isAnalyzing &&
+    currentTurn === playerColor &&
+    !currentChess.isGameOver();
+
+  const canTryAlternativeReply = Boolean(
+    isLatestPosition &&
+      history.length >= 2 &&
+      !history[history.length - 1].isUserMove &&
+      !isBotThinking &&
+      !isAnalyzing &&
+      (() => {
+        const fenBeforeBot = history[history.length - 1].fenBefore;
+        const b = getMovesForPosition(fenBeforeBot, botElo, dbOptions);
+        return b.moves.length >= 2;
+      })()
+  );
+
+  // Deduplicated personal opening list for quick-opening dropdown
+  const personalOpenings = useMemo(() => {
+    const out: Array<{ key: string; label: string; color: Color; moves: string[]; games: number }> = [];
+    const seen = new Set<string>();
+    for (const c of ['w', 'b'] as Color[]) {
+      for (const op of userProfile?.topOpeningsByColor?.[c] ?? []) {
+        const sig = `${c}:${op.moves.slice(0, 3).join(' ')}`;
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        out.push({
+          key: `personal:${c}:${op.moves.join('-')}`,
+          label: `${c === 'w' ? '♔' : '♚'} ${op.name} (${op.games}×)`,
+          color: c,
+          moves: op.moves,
+          games: op.games,
+        });
+      }
+    }
+    return out.slice(0, 6);
+  }, [userProfile]);
 
   const renderPlayerBar = (isTop: boolean) => {
     const sideShown: Color = isTop ? (orientation === 'w' ? 'b' : 'w') : orientation;
     const isBotBar = sideShown !== playerColor;
     const isTurnNow = currentTurn === sideShown && !currentChess.isGameOver();
+    const ratingForTc =
+      settings.timeControl === 'bullet'
+        ? userProfile?.bulletRating
+        : settings.timeControl === 'daily'
+        ? userProfile?.dailyRating
+        : settings.timeControl === 'rapid'
+        ? userProfile?.rapidRating
+        : userProfile?.blitzRating;
 
     return (
       <div className="player-bar">
         <div className="player-bar__left">
-          <BotAvatar avatarId={isBotBar ? activeBot.avatarId : 'coach'} size={36} />
-          <div>
+          <BotAvatar avatarId={isBotBar ? activeBot.avatarId : 'coach'} size={34} />
+          <div className="player-bar__meta">
             <div className="player-name-row">
-              <span className="player-name">{isBotBar ? activeBot.name : userBarLabel}</span>
+              <span className="player-name">
+                {isBotBar
+                  ? activeReplay
+                    ? activeReplay.game.opponentName
+                    : activeBot.name
+                  : userBarLabel}
+              </span>
               <span className="player-elo">
-                {isBotBar ? `(${activeBot.elo} Elo · Bot)` : '(Ziel-Training)'}
+                {isBotBar
+                  ? activeReplay
+                    ? `(${activeReplay.game.opponentRating} · ${getTimeControlLabel(activeReplay.game.timeClass)})`
+                    : `(${activeBot.elo} Elo · Bot)`
+                  : ratingForTc
+                  ? `(${ratingForTc} ${getTimeControlLabel(settings.timeControl)})`
+                  : ''}
               </span>
             </div>
-            {isBotBar && <p className="player-tagline">{activeBot.title}</p>}
+            {isBotBar && !activeReplay && <p className="player-tagline">{activeBot.title}</p>}
           </div>
         </div>
-        {isTurnNow && (
+        {isTurnNow && activeReplay?.mode !== 'view' && (
           <span className="turn-indicator">
             {isBotBar ? (isBotThinking ? 'Überlegt…' : 'Am Zug') : 'Du bist dran'}
           </span>
@@ -646,13 +946,19 @@ export function App() {
 
   return (
     <div className="app-shell">
-      {/* Chess.com Left Navigation Rail */}
+      {/* Chess.com Left Navigation Rail (collapses to compact top bar on iPhone) */}
       <nav className="side-nav" aria-label="Hauptnavigation">
         <div className="brand-lockup">
-          <img src="/icon.svg" alt="" className="brand-icon" width={32} height={32} />
+          <img
+            src={`${import.meta.env.BASE_URL}icon.svg`}
+            alt=""
+            className="brand-icon"
+            width={30}
+            height={30}
+          />
           <div className="brand-text">
             <span className="brand-name">LowElo Chess</span>
-            <span className="brand-sub">Eröffnungscoach</span>
+            <span className="brand-sub">{userProfile?.username ?? 'Eröffnungscoach'}</span>
           </div>
         </div>
 
@@ -664,10 +970,19 @@ export function App() {
               aria-current={activeView === 'train' ? 'page' : undefined}
               onClick={() => setActiveView('train')}
             >
-              <span className="nav-glyph" aria-hidden="true">
-                ♟
-              </span>
+              <span className="nav-glyph" aria-hidden="true">♟</span>
               <span className="nav-label">Trainieren</span>
+            </button>
+          </li>
+          <li>
+            <button
+              type="button"
+              className={`nav-item ${activeView === 'mygames' ? 'nav-item--active' : ''}`}
+              aria-current={activeView === 'mygames' ? 'page' : undefined}
+              onClick={() => setActiveView('mygames')}
+            >
+              <span className="nav-glyph" aria-hidden="true">↺</span>
+              <span className="nav-label">Partien</span>
             </button>
           </li>
           <li>
@@ -677,9 +992,7 @@ export function App() {
               aria-current={activeView === 'openings' ? 'page' : undefined}
               onClick={() => setActiveView('openings')}
             >
-              <span className="nav-glyph" aria-hidden="true">
-                📖
-              </span>
+              <span className="nav-glyph" aria-hidden="true">📖</span>
               <span className="nav-label">Eröffnungen</span>
             </button>
           </li>
@@ -690,9 +1003,7 @@ export function App() {
               aria-current={activeView === 'explorer' ? 'page' : undefined}
               onClick={() => setActiveView('explorer')}
             >
-              <span className="nav-glyph" aria-hidden="true">
-                📊
-              </span>
+              <span className="nav-glyph" aria-hidden="true">📊</span>
               <span className="nav-label">Datenbank</span>
             </button>
           </li>
@@ -703,17 +1014,15 @@ export function App() {
               aria-current={activeView === 'import' ? 'page' : undefined}
               onClick={() => setActiveView('import')}
             >
-              <span className="nav-glyph" aria-hidden="true">
-                ⬇
-              </span>
-              <span className="nav-label">Import</span>
+              <span className="nav-glyph" aria-hidden="true">⬇</span>
+              <span className="nav-label">Sync</span>
             </button>
           </li>
         </ul>
 
         <div className="side-nav__footer">
           <span className="offline-badge-mini">
-            {isOfflineReady ? '● Offline bereit' : '● Lokal aktiv'}
+            {isOnline ? '● Online' : isOfflineReady ? '● Offline bereit' : '● Lokal'}
           </span>
           <button
             type="button"
@@ -721,9 +1030,7 @@ export function App() {
             onClick={() => setSettingsOpen(true)}
             aria-label="Einstellungen öffnen"
           >
-            <span className="nav-glyph" aria-hidden="true">
-              ⚙
-            </span>
+            <span className="nav-glyph" aria-hidden="true">⚙</span>
             <span className="nav-label">Optionen</span>
           </button>
         </div>
@@ -740,18 +1047,36 @@ export function App() {
             <div className="board-stage">
               {/* Compact Setup Strip */}
               <header className="setup-strip">
-                <h1 className="setup-title-sr">Training gegen {activeBot.name}</h1>
+                <h1 className="setup-title-sr">
+                  {activeReplay
+                    ? `Nachspiel vs. ${activeReplay.game.opponentName}`
+                    : `Training vs. ${activeBot.name}`}
+                </h1>
+
+                {/* Time Control Selector auto-matching Umberto1896 ratings */}
+                <label className="setup-control" htmlFor="tc-select">
+                  <span className="setup-control__lbl">Tempo</span>
+                  <select
+                    id="tc-select"
+                    className="setting-select setting-select--sm"
+                    value={settings.timeControl}
+                    onChange={(e) => handleSelectTimeControl(e.target.value as TimeControlFilter)}
+                  >
+                    <option value="blitz">Blitz ({userProfile?.blitzRating ?? 626})</option>
+                    <option value="rapid">Rapid ({userProfile?.rapidRating ?? 671})</option>
+                    <option value="bullet">Bullet ({userProfile?.bulletRating ?? 442})</option>
+                    <option value="daily">Daily ({userProfile?.dailyRating ?? 1152})</option>
+                    <option value="all">Alle Tempi</option>
+                  </select>
+                </label>
 
                 <label className="setup-control" htmlFor="elo-select">
-                  <span>Gegner</span>
+                  <span className="setup-control__lbl">Elo</span>
                   <select
                     id="elo-select"
                     className="setting-select setting-select--sm"
                     value={botElo}
-                    onChange={(e) => {
-                      const nextElo = Number(e.target.value) as EloBucket;
-                      setBotElo(nextElo);
-                    }}
+                    onChange={(e) => setBotElo(Number(e.target.value) as EloBucket)}
                   >
                     {BOT_PROFILES.map((b) => (
                       <option key={b.elo} value={b.elo}>
@@ -778,31 +1103,126 @@ export function App() {
                   </button>
                 </div>
 
-                <label className="setup-control" htmlFor="quick-opening-select">
+                {/* 3-Way Database Balance Switcher */}
+                <div
+                  className="color-toggle balance-toggle"
+                  role="group"
+                  aria-label="Datenbank-Balance zwischen eigenen Partien und allgemeiner Datenbank"
+                >
+                  {([
+                    ['mine_only', 'Meine'],
+                    ['weighted_mix', 'Mix'],
+                    ['general_only', 'Allg.'],
+                  ] as Array<[DataSourceMode, string]>).map(([mode, lbl]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`color-toggle__btn ${
+                        settings.dataSourceMode === mode ? 'color-toggle__btn--active' : ''
+                      }`}
+                      onClick={() => setSettings((s) => ({ ...s, dataSourceMode: mode }))}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="setup-control setup-control--opening" htmlFor="quick-opening-select">
                   <span className="visually-hidden">Eröffnung wählen</span>
                   <select
                     id="quick-opening-select"
                     className="setting-select setting-select--sm"
                     value={activeOpeningId}
                     onChange={(e) => {
-                      const id = e.target.value;
-                      if (!id) {
+                      const val = e.target.value;
+                      if (!val) {
                         startNewGame({ color: playerColor, elo: botElo });
                         return;
                       }
-                      const preset = OPENINGS_CATALOG.find((o) => o.id === id);
+                      if (val.startsWith('personal:')) {
+                        const chosen = personalOpenings.find((p) => p.key === val);
+                        if (chosen) {
+                          setActiveOpeningId(val);
+                          startNewGame({
+                            color: chosen.color,
+                            elo: botElo,
+                            openingMoves: chosen.moves.slice(0, chosen.color === 'w' ? 2 : 3),
+                            openingId: val,
+                          });
+                        }
+                        return;
+                      }
+                      const preset = OPENINGS_CATALOG.find((o) => o.id === val);
                       if (preset) handleStartOpeningPreset(preset);
                     }}
                   >
                     <option value="">Freies Spiel</option>
-                    {OPENINGS_CATALOG.map((o) => (
-                      <option key={o.id} value={o.id}>
-                        {o.color === 'w' ? '♔' : '♚'} {o.name}
-                      </option>
-                    ))}
+                    {personalOpenings.length > 0 && (
+                      <optgroup label={`Deine Eröffnungen (${userBarLabel})`}>
+                        {personalOpenings.map((p) => (
+                          <option key={p.key} value={p.key}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <optgroup label="Kuratierte Eröffnungen">
+                      {OPENINGS_CATALOG.map((o) => (
+                        <option key={o.id} value={o.id}>
+                          {o.color === 'w' ? '♔' : '♚'} {o.name}
+                        </option>
+                      ))}
+                    </optgroup>
                   </select>
                 </label>
               </header>
+
+              {/* Replay Mode Banner */}
+              {activeReplay && (
+                <div className="replay-banner" role="region" aria-label="Nachspiel-Modus">
+                  <div className="replay-banner__info">
+                    <strong>
+                      {activeReplay.mode === 'view'
+                        ? `Partie-Ansicht vs. ${activeReplay.game.opponentName}`
+                        : activeReplay.deviatedAtPly !== null
+                        ? `Frei verzweigt ab Zug ${Math.ceil(activeReplay.deviatedAtPly / 2)}`
+                        : `Nachspiel vs. ${activeReplay.game.opponentName}`}
+                    </strong>
+                    <span>
+                      {getTimeControlLabel(activeReplay.game.timeClass)} ·{' '}
+                      {activeReplay.game.result === 'win'
+                        ? 'Sieg'
+                        : activeReplay.game.result === 'draw'
+                        ? 'Remis'
+                        : 'Niederlage'}
+                    </span>
+                  </div>
+                  <div className="replay-banner__actions">
+                    {activeReplay.mode === 'step' &&
+                      activeReplay.deviatedAtPly === null &&
+                      currentTurn === playerColor &&
+                      viewPly < activeReplay.game.moves.length && (
+                        <button
+                          type="button"
+                          className="btn-ghost-sm"
+                          onClick={handleShowOriginalMove}
+                        >
+                          Originalzug ({formatFigurineSan(activeReplay.game.moves[viewPly], playerColor)})
+                        </button>
+                      )}
+                    <button type="button" className="btn-primary-sm" onClick={handleBranchToBot}>
+                      Ab hier vs. Bot
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      onClick={() => startNewGame({ color: playerColor, elo: botElo })}
+                    >
+                      Beenden
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Board + Eval Bar + Player Bars */}
               <div className="board-cluster">
@@ -849,6 +1269,8 @@ export function App() {
               explorerTurn={currentTurn}
               gameOverMessage={gameOverMessage}
               autoCoach={settings.autoCoach}
+              canTryAlternativeReply={canTryAlternativeReply}
+              onTryAlternativeReply={handleTryAlternativeReply}
               onJumpToPly={(ply) => {
                 setViewPly(ply);
                 setHintArrow(null);
@@ -863,6 +1285,22 @@ export function App() {
           </div>
         )}
 
+        {activeView === 'mygames' && (
+          <MyGamesView
+            profile={userProfile}
+            games={storedGames}
+            isOnline={isOnline}
+            onSyncComplete={refreshOfflineData}
+            onReplayInteractive={(g) => startReplayGame(g, 'step')}
+            onViewFullGame={(g) => startReplayGame(g, 'view')}
+            onPracticeTimeClass={(tc: TimeClass) => {
+              const targetElo = getRecommendedEloForTimeControl(userProfile, tc);
+              setSettings((s) => ({ ...s, timeControl: tc }));
+              startNewGame({ color: playerColor, elo: targetElo });
+            }}
+          />
+        )}
+
         {activeView === 'openings' && (
           <OpeningsView
             theme={settings.boardTheme}
@@ -875,13 +1313,11 @@ export function App() {
           <ExplorerView
             theme={settings.boardTheme}
             defaultElo={botElo}
+            defaultTimeControl={settings.timeControl}
+            defaultDataSource={settings.dataSourceMode}
+            personalWeightBoost={settings.personalWeightBoost}
             onPracticeFromPosition={(fen, _sanHist, elo, color) => {
-              startNewGame({
-                color,
-                elo,
-                customFen: fen,
-                openingId: '',
-              });
+              startNewGame({ color, elo, customFen: fen, openingId: '' });
             }}
           />
         )}
@@ -892,6 +1328,7 @@ export function App() {
             extraSampleGames={extraSampleGames}
             trainingStats={trainingStats}
             isOfflineReady={isOfflineReady}
+            isOnline={isOnline}
             onDataChanged={refreshOfflineData}
           />
         )}

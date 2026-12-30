@@ -1,18 +1,32 @@
 {
   "name": "LowElo Chess — Eröffnungstrainer",
   "short_name": "LowElo Chess",
-  "description": "Offline-Schachtrainer im Chess.com-Stil für Einsteiger und Hobbyspieler mit echten Gegner-Daten nach Elo.",
-  "start_url": "/",
+  "description": "Offline-Schachtrainer im Chess.com-Stil für Umberto1896 und Hobbyspieler mit echten Gegner-Daten nach Elo und Spieldauer.",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
+  "orientation": "portrait",
   "background_color": "#302e2b",
   "theme_color": "#262522",
   "lang": "de",
   "icons": [
     {
-      "src": "/icon.svg",
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

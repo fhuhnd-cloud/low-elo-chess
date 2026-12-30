@@ -46,12 +46,24 @@ export function ChessPiece({ color, type, className = '' }: ChessPieceProps) {
 
       {type === 'n' && (
         <g stroke={stroke} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M22.2 10c10.2 1 16.3 7.8 15.8 28.2H14.5c0-6.8 6.8-5.5 6.8-14.5-.8.8-2.2 1.8-3.8 2.5-1.6.7-3.4.9-4.8.3-1.4-.6-2.3-1.9-2.2-3.4.2-1.2 1.1-2.2 2.2-2.9 1.6-1 3.3-2.6 4.1-4.3.7-1.6 1.5-3.4 2.7-4.8-1-1.3-1.2-2.8-1.2-3.8 1.5.2 2.8 1.1 3.9 2.7z" fill={fill} />
-          <path d="M28.5 14c4.5 3.6 6.8 10.6 6.6 24h2.5c.3-17.8-4.5-23.4-9.1-24z" fill={shade} stroke="none" opacity="0.5" />
-          <path d="M24.2 10.5c3.5.9 6.7 3 8.8 6" stroke={highlight} strokeWidth="1.2" fill="none" />
-          <circle cx="15.8" cy="18.2" r="1.2" fill={detail} stroke="none" />
-          <path d="M12.5 23.2c.4-.4.9-.7 1.4-.7" stroke={detail} strokeWidth="1.3" fill="none" />
-          <rect x="10.5" y="37" width="25.5" height="3.2" rx="1.4" fill={fill} />
+          {/* Symmetrical centered body sitting flush on base (x=11..34, center=22.5) */}
+          <path
+            d="M12.5 37C12.5 31.8 17.8 29.8 18.8 24.4C17.2 25.1 15.6 25.7 14 25.8C12.4 25.9 11.4 24.9 11.3 23.6C11.2 22.3 12.1 21 13.4 20.1C15.1 18.9 16.7 16.8 17.7 14.7C18.3 13.5 19.2 12.5 20.2 11.8C19.6 10.6 19.5 9.4 19.8 8.4C21.1 8.8 22.2 9.8 23.1 11.1C29.4 12 33.4 18.1 32.5 37Z"
+            fill={fill}
+          />
+          {/* Subtle mane shading on right side */}
+          <path
+            d="M25.6 13.4C29.2 16 31.4 21.8 30.8 36.2H32.1C32.9 19.4 29.9 14.4 25.6 13.4Z"
+            fill={shade}
+            stroke="none"
+            opacity="0.58"
+          />
+          <path d="M23.5 12.3C26.4 13.1 28.9 15.2 30.3 18.3" stroke={highlight} strokeWidth="1.2" fill="none" />
+          {/* Eye and nostril */}
+          <circle cx="17.8" cy="17.3" r="1.15" fill={detail} stroke="none" />
+          <path d="M13.6 22.4C14 22.1 14.5 22 14.9 22.1" stroke={detail} strokeWidth="1.3" fill="none" />
+          {/* Centered pedestal base */}
+          <rect x="11" y="37" width="23" height="3.2" rx="1.5" fill={fill} />
         </g>
       )}
 
@@ -67,15 +79,26 @@ export function ChessPiece({ color, type, className = '' }: ChessPieceProps) {
 
       {type === 'q' && (
         <g stroke={stroke} strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="6.8" cy="13.5" r="2.1" fill={fill} />
-          <circle cx="14.2" cy="9.5" r="2.1" fill={fill} />
-          <circle cx="22.5" cy="8.2" r="2.2" fill={fill} />
-          <circle cx="30.8" cy="9.5" r="2.1" fill={fill} />
-          <circle cx="38.2" cy="13.5" r="2.1" fill={fill} />
-          <path d="M9.5 29.5c7.8-2 18.2-2 26 0l3.2-13.5-8.2 9.5L29.8 12l-7.3 12.2L15.2 12l-.7 13.5-8.2-9.5 3.2 13.5z" fill={fill} />
-          <path d="M9.5 29.5c0 2 1.4 2.2 2.4 4.2 1 1.4 1 1.1.5 3.3-1.4 1-1.3 2.6-1.3 2.6h22.8s.1-1.6-1.3-2.6c-.5-2.2-.5-1.9.5-3.3 1-2 2.4-2.2 2.4-4.2-7.8-2-18.2-2-26 0z" fill={fill} />
-          <path d="M12.2 32.8c6.2-1.3 14.4-1.3 20.6 0M12.5 36.2c6.2-1 13.8-1 20 0" fill="none" stroke={detail} strokeWidth="1.25" />
-          <rect x="10.2" y="37.2" width="24.6" height="3" rx="1.4" fill={fill} />
+          {/* Exact mirror-symmetrical 5-point crown around x=22.5 */}
+          <path
+            d="M10.5 29.8L7.5 14.5L13.1 23.6L14.5 11.2L18.7 22.4L22.5 9.8L26.3 22.4L30.5 11.2L31.9 23.6L37.5 14.5L34.5 29.8Z"
+            fill={fill}
+          />
+          <circle cx="7.5" cy="13.0" r="2.0" fill={fill} />
+          <circle cx="14.5" cy="9.6" r="2.0" fill={fill} />
+          <circle cx="22.5" cy="8.1" r="2.1" fill={fill} />
+          <circle cx="30.5" cy="9.6" r="2.0" fill={fill} />
+          <circle cx="37.5" cy="13.0" r="2.0" fill={fill} />
+          {/* Symmetrical collar and skirt sitting flush on base */}
+          <path
+            d="M10.5 29.8C18.2 27.6 26.8 27.6 34.5 29.8C34.2 31.8 33.4 33.3 33.4 35.1C33.4 35.9 33.8 36.4 34 37H11C11.2 36.4 11.6 35.9 11.6 35.1C11.6 33.3 10.8 31.8 10.5 29.8Z"
+            fill={fill}
+          />
+          <path d="M12.3 32.8C18.8 31.4 26.2 31.4 32.7 32.8M12.5 35.4C19 34.4 26 34.4 32.5 35.4" fill="none" stroke={detail} strokeWidth="1.2" />
+          {/* Subtle right-side shading for depth */}
+          <path d="M27.6 29.2C30 29.3 32.2 29.6 33.8 30.2C33.4 32 32.7 33.7 32.8 36.2H28.8C28.8 33.8 28.4 31.3 27.6 29.2Z" fill={shade} stroke="none" opacity="0.45" />
+          {/* Centered pedestal base (10.5..34.5, center=22.5) */}
+          <rect x="10.5" y="37" width="24" height="3.2" rx="1.5" fill={fill} />
         </g>
       )}
 

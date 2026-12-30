@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import type { AppSettings, BoardTheme, BotReplyMode } from '../types/chess';
+import type { AppSettings, BoardTheme, BotReplyMode, DataSourceMode } from '../types/chess';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -14,15 +14,10 @@ export function SettingsDialog({ open, settings, onUpdate, onClose }: SettingsDi
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-
-    if (open && !dialog.open) {
-      dialog.showModal();
-    } else if (!open && dialog.open) {
-      dialog.close();
-    }
+    if (open && !dialog.open) dialog.showModal();
+    else if (!open && dialog.open) dialog.close();
   }, [open]);
 
-  // Fallback for browsers without native closedby="any" (e.g. Safari)
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -87,6 +82,43 @@ export function SettingsDialog({ open, settings, onUpdate, onClose }: SettingsDi
             <option value="classic-green">Klassisch Grün (Chess.com)</option>
             <option value="tournament-brown">Turnier Braun</option>
             <option value="ice-blue">Eisblau</option>
+          </select>
+        </div>
+
+        <div className="setting-group">
+          <label htmlFor="datasource-select" className="setting-label">
+            Standard-Datenbankquelle
+          </label>
+          <select
+            id="datasource-select"
+            className="setting-select"
+            value={settings.dataSourceMode}
+            onChange={(e) =>
+              onUpdate({ ...settings, dataSourceMode: e.target.value as DataSourceMode })
+            }
+          >
+            <option value="mine_only">Nur meine Partien (Umberto1896)</option>
+            <option value="weighted_mix">Mix: Meine gewichtet + Allgemeine DB (empfohlen)</option>
+            <option value="general_only">Nur allgemeine Chess.com-Datenbank</option>
+          </select>
+        </div>
+
+        <div className="setting-group">
+          <label htmlFor="mix-boost-select" className="setting-label">
+            Gewichtung eigener Partien im Mix-Modus
+          </label>
+          <select
+            id="mix-boost-select"
+            className="setting-select"
+            value={settings.personalWeightBoost}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              onUpdate({ ...settings, personalWeightBoost: v === 2 ? 2 : v === 5 ? 5 : 3 });
+            }}
+          >
+            <option value={2}>Sanft (2× · stärker allgemein)</option>
+            <option value={3}>Ausgewogen (3× · empfohlen)</option>
+            <option value={5}>Stark persönlich (5× · bis max. 72%)</option>
           </select>
         </div>
 

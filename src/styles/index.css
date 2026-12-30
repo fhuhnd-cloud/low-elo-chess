@@ -2004,6 +2004,418 @@
     }
   }
 
+  /* New Features: Replay Banner, Personal History, Alt Reply, My Games View */
+  .chessboard-frame {
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  .replay-banner {
+    inline-size: 100%;
+    max-inline-size: calc(var(--board-max) + 38px);
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
+    background-color: var(--bg-surface);
+    border: 1px solid rgba(129, 182, 76, 0.4);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .replay-banner__info {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    font-size: 0.82rem;
+  }
+
+  .replay-banner__info span {
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+  }
+
+  .replay-banner__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .setup-control__lbl {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+  }
+
+  .setup-control--opening {
+    max-inline-size: 100%;
+  }
+
+  .setup-control--opening select {
+    max-inline-size: 240px;
+  }
+
+  .personal-history-line {
+    font-size: 0.76rem;
+    color: var(--text-secondary);
+    padding: 6px 9px;
+    border-radius: var(--radius-sm);
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .personal-history-line strong {
+    color: var(--brand-green);
+  }
+
+  .btn-alt-reply {
+    inline-size: 100%;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    color: var(--text-primary);
+    font-size: 0.78rem;
+    font-weight: 700;
+    min-block-size: 34px;
+    transition: background-color 120ms ease;
+  }
+
+  .btn-alt-reply:hover:not(:disabled) {
+    background-color: var(--bg-elevated);
+  }
+
+  .compare-controls-row {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .text-input--sm {
+    min-block-size: 34px;
+    padding: 5px 10px;
+    font-size: 0.82rem;
+  }
+
+  /* My Games View */
+  .rating-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .rating-card {
+    background-color: var(--bg-nav);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .rating-card__top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .rating-card__tc {
+    font-size: 0.8rem;
+    font-weight: 800;
+    color: var(--brand-green);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+
+  .rating-card__count {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+  }
+
+  .rating-card__elo {
+    font-size: 1.55rem;
+    font-weight: 800;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+  }
+
+  .rating-card__rec {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rating-card__btn {
+    margin-block-start: 6px;
+    inline-size: 100%;
+    text-align: center;
+  }
+
+  .mygames-filters {
+    gap: 8px 12px;
+  }
+
+  .mygames-search {
+    margin-inline-start: auto;
+  }
+
+  .games-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .game-row {
+    display: grid;
+    grid-template-columns: 78px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+    background-color: var(--bg-nav);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+  }
+
+  .game-row__result {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-sm);
+    padding: 5px 6px;
+    font-weight: 800;
+    font-size: 0.72rem;
+    background-color: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+
+  .game-row--win .game-row__result {
+    background-color: var(--brand-green-tint);
+    color: var(--brand-green);
+  }
+
+  .game-row--loss .game-row__result {
+    background-color: var(--accent-err-bg);
+    color: #f49997;
+  }
+
+  .game-result-symbol {
+    font-size: 1rem;
+    line-height: 1;
+  }
+
+  .game-result-text {
+    font-size: 0.65rem;
+    margin-block-start: 2px;
+  }
+
+  .game-row__info {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-inline-size: 0;
+  }
+
+  .game-row__players {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.88rem;
+  }
+
+  .game-elo-muted,
+  .game-meta-muted {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .game-row__opening {
+    font-size: 0.77rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .game-row__actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  /* Make CoachPanel keep header & toolbar pinned while middle content scrolls on desktop */
+  .coach-panel {
+    overflow: hidden;
+  }
+
+  .coach-card {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    min-block-size: 0;
+  }
+
+  .mini-explorer {
+    flex-shrink: 0;
+  }
+
+  .panel-header,
+  .panel-controls {
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 900px) {
+    .rating-cards-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .coach-panel {
+      overflow: visible;
+    }
+
+    .coach-card {
+      overflow-y: visible;
+    }
+
+    .mygames-search {
+      margin-inline-start: 0;
+      inline-size: 100%;
+    }
+
+    .mygames-search .text-input {
+      inline-size: 100%;
+    }
+
+    .side-nav {
+      padding-block-start: max(8px, env(safe-area-inset-top));
+      padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
+    }
+
+    .app-main {
+      padding-block-end: max(20px, env(safe-area-inset-bottom));
+    }
+  }
+
+  @media (max-width: 430px) {
+    :root {
+      --board-max: 100%;
+    }
+
+    .app-shell,
+    .app-main,
+    .train-layout,
+    .board-stage,
+    .board-cluster,
+    .coach-panel {
+      min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+
+    .board-cluster {
+      gap: 6px;
+    }
+
+    .board-column {
+      flex: 1 1 0;
+      inline-size: auto;
+      min-inline-size: 0;
+    }
+
+    .side-nav {
+      gap: 2px;
+      padding: max(6px, env(safe-area-inset-top)) 6px 6px;
+    }
+
+    .brand-lockup {
+      display: none;
+    }
+
+    .nav-list {
+      flex: 1;
+      justify-content: space-between;
+      gap: 2px;
+    }
+
+    .nav-item {
+      min-inline-size: 40px;
+      min-block-size: 40px;
+      padding: 6px;
+      justify-content: center;
+    }
+
+    .nav-glyph {
+      font-size: 1.15rem;
+    }
+
+    .app-main {
+      padding: 6px 8px max(24px, env(safe-area-inset-bottom));
+    }
+
+    .setup-strip {
+      padding: 6px 8px;
+      gap: 6px;
+      max-inline-size: 100%;
+    }
+
+    .setup-title-sr {
+      font-size: 0.9rem;
+    }
+
+    .setup-control__lbl {
+      display: none;
+    }
+
+    .setup-control--opening {
+      inline-size: 100%;
+    }
+
+    .setup-control--opening select {
+      inline-size: 100%;
+      max-inline-size: none;
+    }
+
+    .eval-bar {
+      inline-size: 20px;
+      margin-block: 42px;
+    }
+
+    .eval-bar__label {
+      font-size: 0.48rem;
+    }
+
+    .player-bar__meta {
+      min-inline-size: 0;
+    }
+
+    .player-name {
+      font-size: 0.85rem;
+    }
+
+    .player-elo {
+      font-size: 0.72rem;
+    }
+
+    .game-row {
+      grid-template-columns: 58px minmax(0, 1fr);
+      gap: 8px;
+      padding: 9px 10px;
+    }
+
+    .game-row__actions {
+      grid-column: 1 / -1;
+      justify-content: flex-end;
+    }
+
+    .source-tag {
+      white-space: normal;
+      text-align: end;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .eval-bar__fill,
     .board-piece,

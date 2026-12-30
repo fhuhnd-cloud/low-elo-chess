@@ -5,6 +5,7 @@ import type {
   BookMoveStat,
   BotMoveDecision,
   BotReplyMode,
+  DatabaseQueryOptions,
   EloBucket,
   EngineAnalysis,
 } from '../types/chess';
@@ -22,8 +23,14 @@ function weightedPick<T>(items: T[], weights: number[]): T {
   return items[items.length - 1];
 }
 
-function chooseBookStat(moves: BookMoveStat[], mode: BotReplyMode): BookMoveStat {
-  const candidates = moves.slice(0, 6);
+function chooseBookStat(moves: BookMoveStat[], mode: BotReplyMode, excludeSan?: string): BookMoveStat | null {
+  let candidates = moves.slice(0, 6);
+  if (excludeSan) {
+    const filtered = candidates.filter((m) => m.san !== excludeSan);
+    if (filtered.length > 0) candidates = filtered;
+    else return null;
+  }
+  if (candidates.length === 0) return null;
   if (mode === 'most_common' || candidates.length === 1) {
     return candidates[0];
   }
@@ -36,7 +43,9 @@ export async function chooseBotMove(
   fen: string,
   botElo: EloBucket,
   mode: BotReplyMode,
-  engine?: StockfishEngine | null
+  engine?: StockfishEngine | null,
+  dbOptions?: DatabaseQueryOptions,
+  excludeSan?: string
 ): Promise<BotMoveDecision | null> {
   const chess = new Chess(fen);
   if (chess.isGameOver()) return null;
@@ -45,37 +54,45 @@ export async function chooseBotMove(
   const turn = chess.turn();
   const turnSign = turn === 'w' ? 1 : -1;
 
-  // 1. Check Elo-specific Chess.com opening database first
-  const book = getMovesForPosition(fen, botElo);
+  // 1. Check Elo- & balance-specific opening database first
+  const book = getMovesForPosition(fen, botElo, dbOptions);
   if (book.moves.length > 0) {
-    const picked = chooseBookStat(book.moves, mode);
-    const legal = chess.moves({ verbose: true }).find((m) => m.san === picked.san);
-    if (legal) {
-      const sourceKind: BotMoveDecision['source'] =
-        picked.source === 'user'
-          ? 'user-book'
-          : picked.source === 'chesscom'
-          ? 'chesscom-book'
-          : 'curated-book';
+    const picked = chooseBookStat(book.moves, mode, excludeSan);
+    if (picked) {
+      const legal = chess.moves({ verbose: true }).find((m) => m.san === picked.san);
+      if (legal) {
+        const sourceKind: BotMoveDecision['source'] =
+          picked.source === 'user'
+            ? 'user-book'
+            : picked.source === 'mix'
+            ? 'mix-book'
+            : picked.source === 'chesscom'
+            ? 'chesscom-book'
+            : 'curated-book';
 
-      const sourceName =
-        sourceKind === 'user-book'
-          ? 'deinen Chess.com-Partien'
-          : sourceKind === 'chesscom-book'
-          ? 'der Chess.com-Datenbank'
-          : 'dem Basisbuch';
+        let note = '';
+        if (sourceKind === 'user-book') {
+          note = `Typische Antwort deiner Gegner (${picked.frequencyPct}% in deinen Partien).`;
+        } else if (sourceKind === 'mix-book') {
+          note = `Übliche Antwort auf ~${botElo} Elo (${picked.frequencyPct}% im Mix: ${book.personalWeightPct}% eigene).`;
+        } else if (sourceKind === 'chesscom-book') {
+          note = `Übliche Antwort auf ~${botElo} Elo (${picked.frequencyPct}% in der Chess.com-DB).`;
+        } else {
+          note = `Übliche Antwort auf ~${botElo} Elo (${picked.frequencyPct}% im Basisbuch).`;
+        }
 
-      return {
-        uci: picked.uci,
-        san: picked.san,
-        from: legal.from,
-        to: legal.to,
-        promotion: legal.promotion,
-        source: sourceKind,
-        frequencyPct: picked.frequencyPct,
-        gamesInDb: picked.games,
-        note: `Übliche Antwort auf ~${botElo} Elo (${picked.frequencyPct}% in ${sourceName}).`,
-      };
+        return {
+          uci: picked.uci,
+          san: picked.san,
+          from: legal.from,
+          to: legal.to,
+          promotion: legal.promotion,
+          source: sourceKind,
+          frequencyPct: picked.frequencyPct,
+          gamesInDb: picked.games,
+          note,
+        };
+      }
     }
   }
 
@@ -87,11 +104,16 @@ export async function chooseBotMove(
     analysis = fallbackAnalyzePosition(fen, 4, 2);
   }
 
-  const lines = analysis.lines;
+  let lines = analysis.lines;
+  if (excludeSan && lines.length > 1) {
+    const alt = lines.filter((l) => l.san !== excludeSan);
+    if (alt.length > 0) lines = alt;
+  }
+
   const legalMoves = chess.moves({ verbose: true });
 
   if (lines.length === 0) {
-    const fallback = legalMoves[0];
+    const fallback = legalMoves.find((m) => m.san !== excludeSan) ?? legalMoves[0];
     return {
       uci: `${fallback.from}${fallback.to}${fallback.promotion ?? ''}`,
       san: fallback.san,
@@ -106,9 +128,7 @@ export async function chooseBotMove(
   const bestLine = lines[0];
   const roll = Math.random();
 
-  // Calibrated human-like imperfection without nonsensical random king walks
   if (roll < bot.blunderRate && lines.length >= 2) {
-    // Pick a weaker engine candidate (still sane enough) or natural developing/capture move
     const nonBest = lines.slice(1);
     const chosenLine = nonBest[Math.floor(Math.random() * nonBest.length)];
     return {
@@ -122,12 +142,10 @@ export async function chooseBotMove(
     };
   }
 
-  // Otherwise softmax over top engine lines scaled by bot Elo
   const temp = Math.max(25, bot.acplTarget * 0.75);
   const bestMoverCp = turnSign * bestLine.cp;
   const weights = lines.map((line) => {
-    const diff = turnSign * line.cp - bestMoverCp; // <= 0
-    // Prevent bots >= 1200 from randomly throwing away more than 2 pawns
+    const diff = turnSign * line.cp - bestMoverCp;
     if (botElo >= 1200 && diff < -200) return 0.01;
     if (botElo >= 800 && diff < -350) return 0.01;
     return Math.exp(diff / temp);

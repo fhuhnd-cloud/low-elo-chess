@@ -6,6 +6,7 @@
   "scripts": {
     "copy:stockfish": "node scripts/copy-stockfish.mjs",
     "harvest:chesscom": "node scripts/harvest-chesscom.mjs",
+    "harvest:user": "node scripts/harvest-user.mjs",
     "postinstall": "node scripts/copy-stockfish.mjs",
     "predev": "npm run copy:stockfish",
     "dev": "vite",

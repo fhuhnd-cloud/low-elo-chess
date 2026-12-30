@@ -26,6 +26,8 @@ interface CoachPanelProps {
   explorerTurn: Color;
   gameOverMessage: string | null;
   autoCoach: boolean;
+  canTryAlternativeReply: boolean;
+  onTryAlternativeReply: () => void;
   onJumpToPly: (ply: number) => void;
   onRetryMove: () => void;
   onUndoPair: () => void;
@@ -51,6 +53,8 @@ export function CoachPanel({
   explorerTurn,
   gameOverMessage,
   autoCoach,
+  canTryAlternativeReply,
+  onTryAlternativeReply,
   onJumpToPly,
   onRetryMove,
   onUndoPair,
@@ -133,7 +137,7 @@ export function CoachPanel({
           <BotAvatar avatarId="coach" size={44} className="coach-avatar" />
           <div className="coach-speech">
             {isAnalyzing ? (
-              <p className="coach-status-text">Analysiere deinen Zug mit Stockfish & Chess.com-Daten…</p>
+              <p className="coach-status-text">Analysiere deinen Zug mit Stockfish & Datenbank…</p>
             ) : isBotThinking ? (
               <p className="coach-status-text">
                 {activeBot.name} ({activeBot.elo} Elo) überlegt eine typische Antwort…
@@ -184,14 +188,16 @@ export function CoachPanel({
             <BotAvatar avatarId={activeBot.avatarId} size={24} />
             <span className="bot-reply-strip__text">
               <strong>
-                {activeBot.name}: {formatFigurineSan(botReplyEntry.san, botReplyEntry.color)}
+                {botReplyEntry.botDecision.source === 'replay-game'
+                  ? `Originalzug: ${formatFigurineSan(botReplyEntry.san, botReplyEntry.color)}`
+                  : `${activeBot.name}: ${formatFigurineSan(botReplyEntry.san, botReplyEntry.color)}`}
               </strong>{' '}
               — {botReplyEntry.botDecision.note}
             </span>
           </div>
         )}
 
-        {/* Tactical notes & Recommendations */}
+        {/* Tactical notes, personal history & Recommendations */}
         {showCoachFeedback && coachedFeedback && autoCoach && !isAnalyzing && (
           <div className="coach-details">
             {coachedFeedback.tacticalNotes.length > 0 && (
@@ -202,8 +208,20 @@ export function CoachPanel({
               </ul>
             )}
 
+            {coachedFeedback.personalStatHere && coachedFeedback.personalStatHere.length > 0 && (
+              <p className="personal-history-line">
+                <strong>Deine Bilanz hier:</strong>{' '}
+                {coachedFeedback.personalStatHere
+                  .slice(0, 3)
+                  .map(
+                    (s) =>
+                      `${formatFigurineSan(s.san, activeSideToShow)} (${s.games}× · ${s.winRate}%)`
+                  )
+                  .join(' · ')}
+              </p>
+            )}
+
             <div className="rec-grid">
-              {/* Practical Recommendation (Opponent Elo DB) */}
               {coachedFeedback.practicalRec && (
                 <button
                   type="button"
@@ -241,7 +259,6 @@ export function CoachPanel({
                 </button>
               )}
 
-              {/* Theoretical Best (Stockfish) */}
               {coachedFeedback.theoreticalRec && (
                 <button
                   type="button"
@@ -296,21 +313,22 @@ export function CoachPanel({
         )}
       </section>
 
-      {/* Mini Explorer: Real Opponent Replies at Selected Elo */}
+      {/* Mini Explorer: Real Opponent Replies respecting 3-way balance */}
       <section className="mini-explorer" aria-label={`Übliche Züge auf ${activeBot.elo} Elo`}>
         <div className="section-heading-row">
           <h2 className="section-heading">
             Übliche Züge ({explorerTurn === 'w' ? 'Weiß' : 'Schwarz'} · {activeBot.elo} Elo)
           </h2>
-          <span className="source-tag" title={`${explorerBook.totalGames} Partien`}>
-            {explorerBook.isChessComReal ? 'Chess.com' : 'Basisbuch'}
-            {explorerBook.totalGames > 0 ? ` · ${explorerBook.totalGames}` : ''}
+          <span className="source-tag" title={explorerBook.sourceLabel}>
+            {explorerBook.sourceLabel}
           </span>
         </div>
 
         {explorerBook.moves.length === 0 ? (
           <p className="empty-inline-text">
-            Für diese Stellung liegen noch keine Datenbank-Züge vor — Stockfish übernimmt die Analyse.
+            {explorerBook.modeUsed === 'mine_only'
+              ? 'Noch keine eigenen Partien in dieser Stellung — schalte auf „Mix“ oder „Allg.“, um die Chess.com-Datenbank hinzuzuziehen.'
+              : 'Für diese Stellung liegen noch keine Datenbank-Züge vor — Stockfish übernimmt die Analyse.'}
           </p>
         ) : (
           <ul className="explorer-bars">
@@ -335,7 +353,10 @@ export function CoachPanel({
                       {formatFigurineSan(mv.san, explorerTurn)}
                     </span>
                     <span className="explorer-row__freq">{mv.frequencyPct.toFixed(0)}%</span>
-                    <span className="wdl-bar" aria-label={`Weiß ${Math.round(wPct)}%, Remis ${Math.round(dPct)}%, Schwarz ${Math.round(bPct)}%`}>
+                    <span
+                      className="wdl-bar"
+                      aria-label={`Weiß ${Math.round(wPct)}%, Remis ${Math.round(dPct)}%, Schwarz ${Math.round(bPct)}%`}
+                    >
                       <span className="wdl-bar__w" style={{ inlineSize: `${wPct}%` }} />
                       <span className="wdl-bar__d" style={{ inlineSize: `${dPct}%` }} />
                       <span className="wdl-bar__b" style={{ inlineSize: `${bPct}%` }} />
@@ -346,6 +367,17 @@ export function CoachPanel({
               );
             })}
           </ul>
+        )}
+
+        {canTryAlternativeReply && (
+          <button
+            type="button"
+            className="btn-alt-reply"
+            disabled={isBotThinking || isAnalyzing}
+            onClick={onTryAlternativeReply}
+          >
+            ↻ Andere übliche Gegner-Antwort testen
+          </button>
         )}
       </section>
 

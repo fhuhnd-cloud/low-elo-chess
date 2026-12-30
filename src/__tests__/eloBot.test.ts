@@ -7,9 +7,21 @@ describe('eloBot', () => {
     const chess = new Chess();
     const decision = await chooseBotMove(chess.fen(), 600, 'most_common', null);
     expect(decision).not.toBeNull();
-    expect(['chesscom-book', 'user-book', 'curated-book']).toContain(decision!.source);
+    expect(['chesscom-book', 'user-book', 'mix-book', 'curated-book']).toContain(decision!.source);
     const mv = chess.move(decision!.san);
     expect(mv).toBeTruthy();
+
+    // Alternative reply skips the previously returned move
+    const alt = await chooseBotMove(
+      new Chess().fen(),
+      600,
+      'most_common',
+      null,
+      { dataSourceMode: 'weighted_mix', timeControl: 'blitz' },
+      decision!.san
+    );
+    expect(alt).not.toBeNull();
+    expect(alt!.san).not.toBe(decision!.san);
   });
 
   it('picks legal humanized move out of book using fallback evaluator', async () => {
