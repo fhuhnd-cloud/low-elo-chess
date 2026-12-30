@@ -1,0 +1,5 @@
+{
+  "name": "LowElo Chess — Eröffnungstrainer",
+  "description": "Offline-Schachtrainer im Chess.com-Stil für Einsteiger und Hobbyspieler (400–1600 Elo) mit echten Chess.com-Gegnerdaten, Stockfish 19 WASM und verständlichem Coach-Feedback.",
+  "requestFramePermissions": []
+}
