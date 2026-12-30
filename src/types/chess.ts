@@ -76,6 +76,7 @@ export interface PositionBookResult {
   isChessComReal: boolean;
   blendedFromNeighbors: boolean;
   modeUsed: DataSourceMode;
+  generalTimeClassUsed?: TimeControlFilter;
 }
 
 export interface EngineLine {
@@ -299,8 +300,14 @@ export interface ChessComBookBundle {
     totalGames: number;
     playersSampled: number;
     gamesByBucket: Record<string, number>;
+    gamesByTimeClass?: Partial<Record<TimeClass, number>>;
     positionCount: number;
+    positionCountByTimeClass?: Partial<Record<TimeControlFilter, number>>;
     maxPlies: number;
   };
-  positions: Record<string, Record<string, BookMoveRaw[]>>;
+  positionsByTimeClass: Record<
+    TimeControlFilter,
+    Record<string, Record<string, BookMoveRaw[]>>
+  >;
+  positions?: Record<string, Record<string, BookMoveRaw[]>>;
 }

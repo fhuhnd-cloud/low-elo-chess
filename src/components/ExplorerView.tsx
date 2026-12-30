@@ -18,9 +18,15 @@ interface ExplorerViewProps {
   theme: BoardTheme;
   defaultElo: EloBucket;
   defaultTimeControl: TimeControlFilter;
-  defaultDataSource: DataSourceMode;
+  defaultDataSource?: DataSourceMode;
   personalWeightBoost: number;
-  onPracticeFromPosition: (fen: string, sanHistory: string[], elo: EloBucket, color: Color) => void;
+  onPracticeFromPosition: (
+    fen: string,
+    sanHistory: string[],
+    elo: EloBucket,
+    color: Color,
+    timeControl?: TimeControlFilter
+  ) => void;
 }
 
 const PRESET_JUMPS: Array<{ label: string; moves: string[] }> = [
@@ -36,17 +42,19 @@ export function ExplorerView({
   theme,
   defaultElo,
   defaultTimeControl,
-  defaultDataSource,
   personalWeightBoost,
   onPracticeFromPosition,
 }: ExplorerViewProps) {
   const [sanHistory, setSanHistory] = useState<string[]>(['d4', 'd5', 'Bf4']);
   const [leftElo, setLeftElo] = useState<EloBucket>(defaultElo);
-  const [rightElo, setRightElo] = useState<EloBucket>(defaultElo >= 1200 ? 600 : 1200);
-  const [timeControl, setTimeControl] = useState<TimeControlFilter>(defaultTimeControl);
-  const [leftMode, setLeftMode] = useState<DataSourceMode>(
-    defaultDataSource === 'general_only' ? 'weighted_mix' : defaultDataSource
+  const [rightElo, setRightElo] = useState<EloBucket>(defaultElo);
+  const [leftTc, setLeftTc] = useState<TimeControlFilter>(
+    defaultTimeControl === 'all' ? 'bullet' : defaultTimeControl
   );
+  const [rightTc, setRightTc] = useState<TimeControlFilter>(
+    defaultTimeControl === 'daily' ? 'bullet' : 'daily'
+  );
+  const [leftMode, setLeftMode] = useState<DataSourceMode>('general_only');
   const [rightMode, setRightMode] = useState<DataSourceMode>('general_only');
   const [hoverArrow, setHoverArrow] = useState<BoardArrow | null>(null);
 
@@ -69,19 +77,19 @@ export function ExplorerView({
     () =>
       getMovesForPosition(fen, leftElo, {
         dataSourceMode: leftMode,
-        timeControl,
+        timeControl: leftTc,
         personalWeightBoost,
       }),
-    [fen, leftElo, leftMode, timeControl, personalWeightBoost]
+    [fen, leftElo, leftMode, leftTc, personalWeightBoost]
   );
   const rightBook = useMemo(
     () =>
       getMovesForPosition(fen, rightElo, {
         dataSourceMode: rightMode,
-        timeControl,
+        timeControl: rightTc,
         personalWeightBoost,
       }),
-    [fen, rightElo, rightMode, timeControl, personalWeightBoost]
+    [fen, rightElo, rightMode, rightTc, personalWeightBoost]
   );
 
   const handleBoardMove = (from: string, to: string, promotion?: PieceSymbol) => {
@@ -99,17 +107,20 @@ export function ExplorerView({
 
   const renderEloColumn = (
     elo: EloBucket,
+    tc: TimeControlFilter,
     mode: DataSourceMode,
     book: ReturnType<typeof getMovesForPosition>,
     onSelectElo: (e: EloBucket) => void,
-    onSelectMode: (m: DataSourceMode) => void
+    onSelectTc: (t: TimeControlFilter) => void,
+    onSelectMode: (m: DataSourceMode) => void,
+    sideLabel: string
   ) => (
     <div className="explorer-compare-card">
       <div className="compare-card-header">
         <div className="compare-controls-row">
           <select
             className="setting-select setting-select--sm"
-            aria-label="Elo-Bereich wählen"
+            aria-label={`${sideLabel}: Elo-Bereich wählen`}
             value={elo}
             onChange={(e) => onSelectElo(Number(e.target.value) as EloBucket)}
           >
@@ -121,7 +132,19 @@ export function ExplorerView({
           </select>
           <select
             className="setting-select setting-select--sm"
-            aria-label="Datenbankquelle wählen"
+            aria-label={`${sideLabel}: Spieldauer wählen`}
+            value={tc}
+            onChange={(e) => onSelectTc(e.target.value as TimeControlFilter)}
+          >
+            {(['bullet', 'blitz', 'rapid', 'daily', 'all'] as TimeControlFilter[]).map((opt) => (
+              <option key={opt} value={opt}>
+                {getTimeControlLabel(opt)}
+              </option>
+            ))}
+          </select>
+          <select
+            className="setting-select setting-select--sm"
+            aria-label={`${sideLabel}: Datenbankquelle wählen`}
             value={mode}
             onChange={(e) => onSelectMode(e.target.value as DataSourceMode)}
           >
@@ -179,28 +202,13 @@ export function ExplorerView({
       <div className="page-header">
         <div>
           <h1 id="explorer-heading" className="page-title">
-            Gegner-Datenbank & Elo-Vergleich
+            Gegner-Datenbank & Tempo-Vergleich
           </h1>
           <p className="page-subtitle">
-            Vergleiche deine eigenen Partien (Umberto1896) direkt mit der allgemeinen Chess.com-DB
-            und verschiedenen Elo-Bereichen.
+            Vergleiche Züge direkt nach Elo, Spieldauer (z. B. Bullet vs. Daily) und deinen eigenen
+            Partien (Umberto1896).
           </p>
         </div>
-
-        <label className="compare-label">
-          <span>Spieldauer</span>
-          <select
-            className="setting-select setting-select--sm"
-            value={timeControl}
-            onChange={(e) => setTimeControl(e.target.value as TimeControlFilter)}
-          >
-            {(['all', 'blitz', 'rapid', 'bullet', 'daily'] as TimeControlFilter[]).map((tc) => (
-              <option key={tc} value={tc}>
-                {getTimeControlLabel(tc)}
-              </option>
-            ))}
-          </select>
-        </label>
       </div>
 
       <div className="preset-jumps">
@@ -250,17 +258,35 @@ export function ExplorerView({
               <button
                 type="button"
                 className="btn-primary-sm"
-                onClick={() => onPracticeFromPosition(fen, sanHistory, leftElo, turn)}
+                onClick={() => onPracticeFromPosition(fen, sanHistory, leftElo, turn, leftTc)}
               >
-                Ab hier gegen ~{leftElo} Elo üben
+                Ab hier vs. ~{leftElo} ({getTimeControlLabel(leftTc)}) üben
               </button>
             </div>
           </div>
         </div>
 
         <div className="explorer-compare-col">
-          {renderEloColumn(leftElo, leftMode, leftBook, setLeftElo, setLeftMode)}
-          {renderEloColumn(rightElo, rightMode, rightBook, setRightElo, setRightMode)}
+          {renderEloColumn(
+            leftElo,
+            leftTc,
+            leftMode,
+            leftBook,
+            setLeftElo,
+            setLeftTc,
+            setLeftMode,
+            'Vergleich links'
+          )}
+          {renderEloColumn(
+            rightElo,
+            rightTc,
+            rightMode,
+            rightBook,
+            setRightElo,
+            setRightTc,
+            setRightMode,
+            'Vergleich rechts'
+          )}
           <p className="explorer-legend">
             <span className="legend-item">
               <span className="legend-swatch legend-swatch--w" /> Weiß-Sieg

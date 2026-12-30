@@ -1,8 +1,28 @@
 import { Chess } from 'chess.js';
 import { describe, expect, it } from 'vitest';
+import { getCalibratedBotParams } from '../data/botProfiles';
 import { chooseBotMove } from '../engine/eloBot';
 
 describe('eloBot', () => {
+  it('calibrates effective Elo, blunder rate, and search depth by time control', () => {
+    const bullet = getCalibratedBotParams(600, 'bullet');
+    const blitz = getCalibratedBotParams(600, 'blitz');
+    const rapid = getCalibratedBotParams(600, 'rapid');
+    const daily = getCalibratedBotParams(600, 'daily');
+
+    expect(bullet.effectiveElo).toBeGreaterThan(blitz.effectiveElo);
+    expect(blitz.effectiveElo).toBeGreaterThan(rapid.effectiveElo);
+    expect(rapid.effectiveElo).toBeGreaterThan(daily.effectiveElo);
+
+    expect(bullet.blunderRate).toBeGreaterThan(blitz.blunderRate);
+    expect(blitz.blunderRate).toBeGreaterThan(rapid.blunderRate);
+    expect(rapid.blunderRate).toBeGreaterThan(daily.blunderRate);
+
+    expect(daily.engineDepth).toBeGreaterThan(bullet.engineDepth);
+    expect(daily.preventObviousDailyBlunder).toBe(true);
+    expect(bullet.preventObviousDailyBlunder).toBe(false);
+  });
+
   it('picks a legal Chess.com book move in opening positions', async () => {
     const chess = new Chess();
     const decision = await chooseBotMove(chess.fen(), 600, 'most_common', null);
@@ -22,6 +42,25 @@ describe('eloBot', () => {
     );
     expect(alt).not.toBeNull();
     expect(alt!.san).not.toBe(decision!.san);
+  });
+
+  it('picks legal moves with bullet and daily time-control calibration', async () => {
+    const startFen = new Chess().fen();
+    const bulletMove = await chooseBotMove(startFen, 600, 'weighted', null, {
+      dataSourceMode: 'general_only',
+      timeControl: 'bullet',
+    });
+    const dailyMove = await chooseBotMove(startFen, 600, 'weighted', null, {
+      dataSourceMode: 'general_only',
+      timeControl: 'daily',
+    });
+    expect(bulletMove).not.toBeNull();
+    expect(bulletMove!.note).toContain('Bullet');
+    expect(new Chess(startFen).move(bulletMove!.san)).toBeTruthy();
+
+    expect(dailyMove).not.toBeNull();
+    expect(dailyMove!.note).toContain('Daily');
+    expect(new Chess(startFen).move(dailyMove!.san)).toBeTruthy();
   });
 
   it('picks legal humanized move out of book using fallback evaluator', async () => {

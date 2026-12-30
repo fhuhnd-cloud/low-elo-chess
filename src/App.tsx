@@ -12,7 +12,7 @@ import { ImportView } from './components/ImportView';
 import { MyGamesView } from './components/MyGamesView';
 import { OpeningsView } from './components/OpeningsView';
 import { SettingsDialog } from './components/SettingsDialog';
-import { BOT_PROFILES, getBotProfile } from './data/botProfiles';
+import { BOT_PROFILES, getBotProfile, getCalibratedBotParams } from './data/botProfiles';
 import { syncDefaultUserIfStale } from './data/chesscomImport';
 import { OPENINGS_CATALOG, detectOpeningName } from './data/curatedOpenings';
 import {
@@ -932,7 +932,11 @@ export function App() {
                   : ''}
               </span>
             </div>
-            {isBotBar && !activeReplay && <p className="player-tagline">{activeBot.title}</p>}
+            {isBotBar && !activeReplay && (
+              <p className="player-tagline">
+                {activeBot.title} · {getCalibratedBotParams(botElo, settings.timeControl).riskProfileLabel}
+              </p>
+            )}
           </div>
         </div>
         {isTurnNow && activeReplay?.mode !== 'view' && (
@@ -1316,7 +1320,10 @@ export function App() {
             defaultTimeControl={settings.timeControl}
             defaultDataSource={settings.dataSourceMode}
             personalWeightBoost={settings.personalWeightBoost}
-            onPracticeFromPosition={(fen, _sanHist, elo, color) => {
+            onPracticeFromPosition={(fen, _sanHist, elo, color, tc) => {
+              if (tc) {
+                setSettings((s) => ({ ...s, timeControl: tc }));
+              }
               startNewGame({ color, elo, customFen: fen, openingId: '' });
             }}
           />

@@ -1,6 +1,6 @@
 import { Chess } from 'chess.js';
-import { getBotProfile } from '../data/botProfiles';
-import { getMovesForPosition } from '../data/openingDatabase';
+import { getBotProfile, getCalibratedBotParams } from '../data/botProfiles';
+import { getMovesForPosition, getTimeControlLabel } from '../data/openingDatabase';
 import type {
   BookMoveStat,
   BotMoveDecision,
@@ -23,7 +23,12 @@ function weightedPick<T>(items: T[], weights: number[]): T {
   return items[items.length - 1];
 }
 
-function chooseBookStat(moves: BookMoveStat[], mode: BotReplyMode, excludeSan?: string): BookMoveStat | null {
+function chooseBookStat(
+  moves: BookMoveStat[],
+  mode: BotReplyMode,
+  bookExponent: number,
+  excludeSan?: string
+): BookMoveStat | null {
   let candidates = moves.slice(0, 6);
   if (excludeSan) {
     const filtered = candidates.filter((m) => m.san !== excludeSan);
@@ -34,7 +39,7 @@ function chooseBookStat(moves: BookMoveStat[], mode: BotReplyMode, excludeSan?: 
   if (mode === 'most_common' || candidates.length === 1) {
     return candidates[0];
   }
-  const exponent = mode === 'varied' ? 0.5 : 0.85;
+  const exponent = mode === 'varied' ? 0.5 : bookExponent;
   const weights = candidates.map((m) => Math.pow(Math.max(1, m.games), exponent));
   return weightedPick(candidates, weights);
 }
@@ -50,14 +55,17 @@ export async function chooseBotMove(
   const chess = new Chess(fen);
   if (chess.isGameOver()) return null;
 
+  const timeControl = dbOptions?.timeControl ?? 'all';
+  const tcLabel = getTimeControlLabel(timeControl);
   const bot = getBotProfile(botElo);
+  const cal = getCalibratedBotParams(botElo, timeControl);
   const turn = chess.turn();
   const turnSign = turn === 'w' ? 1 : -1;
 
-  // 1. Check Elo- & balance-specific opening database first
+  // 1. Check Elo-, time-control- & balance-specific opening database first
   const book = getMovesForPosition(fen, botElo, dbOptions);
   if (book.moves.length > 0) {
-    const picked = chooseBookStat(book.moves, mode, excludeSan);
+    const picked = chooseBookStat(book.moves, mode, cal.bookExponent, excludeSan);
     if (picked) {
       const legal = chess.moves({ verbose: true }).find((m) => m.san === picked.san);
       if (legal) {
@@ -70,15 +78,20 @@ export async function chooseBotMove(
             ? 'chesscom-book'
             : 'curated-book';
 
+        const tcUsedLabel =
+          book.generalTimeClassUsed && book.generalTimeClassUsed !== 'all'
+            ? getTimeControlLabel(book.generalTimeClassUsed)
+            : tcLabel;
+
         let note = '';
         if (sourceKind === 'user-book') {
-          note = `Typische Antwort deiner Gegner (${picked.frequencyPct}% in deinen Partien).`;
+          note = `Typische Antwort deiner Gegner im ${tcLabel} (${picked.frequencyPct}% · ${book.sourceLabel}).`;
         } else if (sourceKind === 'mix-book') {
-          note = `Übliche Antwort auf ~${botElo} Elo (${picked.frequencyPct}% im Mix: ${book.personalWeightPct}% eigene).`;
+          note = `Übliche Antwort auf ~${botElo} ${tcUsedLabel} (${picked.frequencyPct}% · ${book.sourceLabel}).`;
         } else if (sourceKind === 'chesscom-book') {
-          note = `Übliche Antwort auf ~${botElo} Elo (${picked.frequencyPct}% in der Chess.com-DB).`;
+          note = `Übliche Antwort auf ~${botElo} ${tcUsedLabel} (${picked.frequencyPct}% · ${book.sourceLabel}).`;
         } else {
-          note = `Übliche Antwort auf ~${botElo} Elo (${picked.frequencyPct}% im Basisbuch).`;
+          note = `Übliche Antwort auf ~${botElo} ${tcLabel} (${picked.frequencyPct}% · ${book.sourceLabel}).`;
         }
 
         return {
@@ -96,10 +109,10 @@ export async function chooseBotMove(
     }
   }
 
-  // 2. Out of book: humanized Elo-calibrated choice from engine + natural moves
+  // 2. Out of book: humanized Elo- & time-control-calibrated choice from engine + natural moves
   let analysis: EngineAnalysis;
   if (engine) {
-    analysis = await engine.analyzePosition(fen, { depth: 9, multiPv: 4 });
+    analysis = await engine.analyzePosition(fen, { depth: cal.engineDepth, multiPv: 4 });
   } else {
     analysis = fallbackAnalyzePosition(fen, 4, 2);
   }
@@ -121,15 +134,20 @@ export async function chooseBotMove(
       to: fallback.to,
       promotion: fallback.promotion,
       source: 'engine-humanized',
-      note: `${bot.name} (${botElo} Elo) improvisiert außerhalb der Eröffnung.`,
+      note: `${bot.name} (${botElo} ${tcLabel} · ~${cal.effectiveElo} Effektiv) improvisiert außerhalb der Eröffnung.`,
     };
   }
 
   const bestLine = lines[0];
+  const bestMoverCp = turnSign * bestLine.cp;
   const roll = Math.random();
 
-  if (roll < bot.blunderRate && lines.length >= 2) {
-    const nonBest = lines.slice(1);
+  if (roll < cal.blunderRate && lines.length >= 2) {
+    let nonBest = lines.slice(1);
+    if (cal.preventObviousDailyBlunder && botElo > 400) {
+      const safer = nonBest.filter((l) => turnSign * l.cp - bestMoverCp >= -350);
+      if (safer.length > 0) nonBest = safer;
+    }
     const chosenLine = nonBest[Math.floor(Math.random() * nonBest.length)];
     return {
       uci: chosenLine.uci,
@@ -138,17 +156,30 @@ export async function chooseBotMove(
       to: chosenLine.to,
       promotion: chosenLine.promotion,
       source: 'engine-humanized',
-      note: `${bot.name} spielt menschlich ungenau — achte auf taktische Chancen!`,
+      note:
+        timeControl === 'bullet'
+          ? `${bot.name} (${botElo} Bullet · ~${cal.effectiveElo} Effektiv) spielt unter Zeitdruck ungenau — achte auf Taktik!`
+          : `${bot.name} (${botElo} ${tcLabel} · ~${cal.effectiveElo} Effektiv) spielt menschlich ungenau — achte auf taktische Chancen!`,
     };
   }
 
-  const temp = Math.max(25, bot.acplTarget * 0.75);
-  const bestMoverCp = turnSign * bestLine.cp;
+  const temp = Math.max(25, cal.acplTarget * 0.75);
   const weights = lines.map((line) => {
     const diff = turnSign * line.cp - bestMoverCp;
-    if (botElo >= 1200 && diff < -200) return 0.01;
-    if (botElo >= 800 && diff < -350) return 0.01;
-    return Math.exp(diff / temp);
+    let w: number;
+    if (cal.preventObviousDailyBlunder && botElo > 400 && diff < -350) {
+      w = 0.005;
+    } else if (botElo >= 1200 && diff < -200) {
+      w = 0.01;
+    } else if (botElo >= 800 && diff < -350) {
+      w = 0.01;
+    } else {
+      w = Math.exp(diff / temp);
+    }
+    if (cal.sharpnessBias > 0 && diff >= -120 && (line.san.includes('+') || line.san.includes('x'))) {
+      w *= 1 + cal.sharpnessBias;
+    }
+    return w;
   });
 
   const chosen = weightedPick(lines, weights);
@@ -159,6 +190,6 @@ export async function chooseBotMove(
     to: chosen.to,
     promotion: chosen.promotion,
     source: 'engine-humanized',
-    note: `${bot.name} (${botElo} Elo) spielt nach eigener Einschätzung außerhalb der Datenbank.`,
+    note: `${bot.name} (${botElo} ${tcLabel} · ~${cal.effectiveElo} Effektiv) spielt nach eigener Einschätzung außerhalb der Datenbank.`,
   };
 }

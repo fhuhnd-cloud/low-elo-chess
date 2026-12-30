@@ -12,7 +12,7 @@ import {
 } from '../data/openingDatabase';
 
 describe('openingDatabase & curatedOpenings', () => {
-  it('loads real harvested Chess.com PubAPI data across all Elo buckets', () => {
+  it('loads real harvested Chess.com PubAPI data across all Elo buckets and time controls', () => {
     const meta = getChessComBundleMeta();
     expect(meta.source).toBe('Chess.com PubAPI');
     expect(meta.totalGames).toBeGreaterThan(500);
@@ -20,6 +20,31 @@ describe('openingDatabase & curatedOpenings', () => {
     expect(meta.gamesByBucket['400']).toBeGreaterThan(0);
     expect(meta.gamesByBucket['1000']).toBeGreaterThan(0);
     expect(meta.gamesByBucket['1600']).toBeGreaterThan(0);
+    expect(meta.gamesByTimeClass?.bullet ?? 0).toBeGreaterThan(100);
+    expect(meta.gamesByTimeClass?.blitz ?? 0).toBeGreaterThan(100);
+    expect(meta.gamesByTimeClass?.rapid ?? 0).toBeGreaterThan(100);
+    expect(meta.gamesByTimeClass?.daily ?? 0).toBeGreaterThan(100);
+  });
+
+  it('stratifies general Chess.com database queries by time control', () => {
+    const startFen = new Chess().fen();
+    const bullet = getMovesForPosition(startFen, 600, {
+      dataSourceMode: 'general_only',
+      timeControl: 'bullet',
+    });
+    const daily = getMovesForPosition(startFen, 600, {
+      dataSourceMode: 'general_only',
+      timeControl: 'daily',
+    });
+    expect(bullet.isChessComReal).toBe(true);
+    expect(bullet.generalTimeClassUsed).toBe('bullet');
+    expect(bullet.sourceLabel).toContain('Bullet');
+    expect(bullet.moves.length).toBeGreaterThan(0);
+
+    expect(daily.isChessComReal).toBe(true);
+    expect(daily.generalTimeClassUsed).toBe('daily');
+    expect(daily.sourceLabel).toContain('Daily');
+    expect(daily.moves.length).toBeGreaterThan(0);
   });
 
   it('loads Umberto1896 seed profile, games, and maps time classes to right Elo buckets', () => {

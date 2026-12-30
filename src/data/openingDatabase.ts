@@ -222,55 +222,101 @@ function collectRawForUser(
 
 function collectRawForGeneral(
   normFen: string,
-  elo: EloBucket
-): { map: Map<string, BookMoveRaw>; total: number; blended: boolean; isReal: boolean } {
-  const extraBook = getMemoryGeneralExtraBook();
-  const extraPos = extraBook[normFen];
-  const bundlePos = chesscomBundle.positions[normFen];
-  const curatedPos = CURATED_PRIORS[normFen];
+  elo: EloBucket,
+  timeControl: TimeControlFilter
+): {
+  map: Map<string, BookMoveRaw>;
+  total: number;
+  blended: boolean;
+  isReal: boolean;
+  timeClassUsed: TimeControlFilter;
+} {
+  const gatherFromTc = (tc: TimeControlFilter) => {
+    const extraBook = getMemoryGeneralExtraBook(tc);
+    const extraPos = extraBook[normFen];
+    const bundleSource =
+      tc === 'all'
+        ? chesscomBundle.positionsByTimeClass?.all ?? chesscomBundle.positions
+        : chesscomBundle.positionsByTimeClass?.[tc];
+    const bundlePos = bundleSource?.[normFen];
 
-  const map = new Map<string, BookMoveRaw>();
-  let total = 0;
-  let blended = false;
-  const eloStr = String(elo);
+    const map = new Map<string, BookMoveRaw>();
+    let total = 0;
+    let blended = false;
+    const eloStr = String(elo);
 
-  if (extraPos?.[eloStr]) total += mergeRawMoveLists(map, extraPos[eloStr], 1);
-  if (bundlePos?.[eloStr]) total += mergeRawMoveLists(map, bundlePos[eloStr], 1);
+    if (extraPos?.[eloStr]) total += mergeRawMoveLists(map, extraPos[eloStr], 1);
+    if (bundlePos?.[eloStr]) total += mergeRawMoveLists(map, bundlePos[eloStr], 1);
 
-  if (total < 8) {
-    const idx = ELO_BUCKETS.indexOf(elo);
-    const neighbors = [ELO_BUCKETS[idx - 1], ELO_BUCKETS[idx + 1]].filter(
-      (b): b is EloBucket => b !== undefined
-    );
-    for (const nb of neighbors) {
-      const addedE = mergeRawMoveLists(map, extraPos?.[String(nb)], 0.35);
-      const addedB = mergeRawMoveLists(map, bundlePos?.[String(nb)], 0.35);
-      if (addedE > 0 || addedB > 0) {
-        total += (addedE + addedB) * 0.35;
-        blended = true;
+    if (total < 8) {
+      const idx = ELO_BUCKETS.indexOf(elo);
+      const neighbors = [ELO_BUCKETS[idx - 1], ELO_BUCKETS[idx + 1]].filter(
+        (b): b is EloBucket => b !== undefined
+      );
+      for (const nb of neighbors) {
+        const addedE = mergeRawMoveLists(map, extraPos?.[String(nb)], 0.35);
+        const addedB = mergeRawMoveLists(map, bundlePos?.[String(nb)], 0.35);
+        if (addedE > 0 || addedB > 0) {
+          total += (addedE + addedB) * 0.35;
+          blended = true;
+        }
       }
+    }
+
+    return { map, total: Math.round(total), blended };
+  };
+
+  if (timeControl !== 'all') {
+    const tcRes = gatherFromTc(timeControl);
+    if (tcRes.total >= 4 && tcRes.map.size > 0) {
+      return {
+        map: tcRes.map,
+        total: tcRes.total,
+        blended: tcRes.blended,
+        isReal: true,
+        timeClassUsed: timeControl,
+      };
     }
   }
 
-  const realTotal = Math.round(total);
-  if (realTotal >= 5 && map.size > 0) {
-    return { map, total: realTotal, blended, isReal: true };
+  const allRes = gatherFromTc('all');
+  if (allRes.total >= 5 && allRes.map.size > 0) {
+    return {
+      map: allRes.map,
+      total: allRes.total,
+      blended: allRes.blended,
+      isReal: true,
+      timeClassUsed: 'all',
+    };
   }
 
+  const curatedPos = CURATED_PRIORS[normFen];
   if (curatedPos) {
     const curatedMoves = getNearestCuratedBucket(curatedPos, elo);
     if (curatedMoves && curatedMoves.length > 0) {
       const curatedMap = new Map<string, BookMoveRaw>();
       const curatedTotal = mergeRawMoveLists(curatedMap, curatedMoves, 1);
-      return { map: curatedMap, total: curatedTotal, blended: false, isReal: false };
+      return {
+        map: curatedMap,
+        total: curatedTotal,
+        blended: false,
+        isReal: false,
+        timeClassUsed: 'all',
+      };
     }
   }
 
-  if (realTotal > 0 && map.size > 0) {
-    return { map, total: realTotal, blended, isReal: true };
+  if (allRes.total > 0 && allRes.map.size > 0) {
+    return {
+      map: allRes.map,
+      total: allRes.total,
+      blended: allRes.blended,
+      isReal: true,
+      timeClassUsed: 'all',
+    };
   }
 
-  return { map: new Map(), total: 0, blended: false, isReal: false };
+  return { map: new Map(), total: 0, blended: false, isReal: false, timeClassUsed: 'all' };
 }
 
 function normalizeMapToUnitSum(input: Map<string, BookMoveRaw>): Map<string, BookMoveRaw> {
@@ -329,9 +375,12 @@ export function getMovesForPosition(
 
   // 2. ONLY GENERAL CHESS.COM DATABASE
   if (mode === 'general_only') {
-    const genRes = collectRawForGeneral(normFen, elo);
+    const genRes = collectRawForGeneral(normFen, elo, timeControl);
     if (genRes.total > 0 && genRes.map.size > 0) {
       const moves = convertToBookStats(fen, genRes.map, genRes.isReal ? 'chesscom' : 'curated');
+      const usedTcLabel =
+        genRes.timeClassUsed !== 'all' ? getTimeControlLabel(genRes.timeClassUsed) : 'Alle Tempi';
+      const tcSuffix = genRes.blended ? `${usedTcLabel} · ±200` : usedTcLabel;
       return {
         moves,
         totalGames: genRes.total,
@@ -339,13 +388,12 @@ export function getMovesForPosition(
         generalGames: genRes.total,
         personalWeightPct: 0,
         sourceLabel: genRes.isReal
-          ? genRes.blended
-            ? 'Allgemeine DB (Elo ±200)'
-            : 'Allgemeine Chess.com-DB'
+          ? `Allg. Chess.com-DB (${tcSuffix})`
           : 'Basis-Eröffnungsbuch',
         isChessComReal: genRes.isReal,
         blendedFromNeighbors: genRes.blended,
         modeUsed: 'general_only',
+        generalTimeClassUsed: genRes.timeClassUsed,
       };
     }
     return {
@@ -358,12 +406,15 @@ export function getMovesForPosition(
       isChessComReal: false,
       blendedFromNeighbors: false,
       modeUsed: 'general_only',
+      generalTimeClassUsed: 'all',
     };
   }
 
   // 3. WEIGHTED MIX (PERSONAL + GENERAL BALANCED)
   const userRes = collectRawForUser(normFen, elo, timeControl);
-  const genRes = collectRawForGeneral(normFen, elo);
+  const genRes = collectRawForGeneral(normFen, elo, timeControl);
+  const usedTcLabel =
+    genRes.timeClassUsed !== 'all' ? getTimeControlLabel(genRes.timeClassUsed) : 'Alle Tempi';
 
   if (userRes.total === 0 && genRes.total === 0) {
     return {
@@ -376,6 +427,7 @@ export function getMovesForPosition(
       isChessComReal: false,
       blendedFromNeighbors: false,
       modeUsed: 'weighted_mix',
+      generalTimeClassUsed: 'all',
     };
   }
 
@@ -387,10 +439,13 @@ export function getMovesForPosition(
       personalGames: 0,
       generalGames: genRes.total,
       personalWeightPct: 0,
-      sourceLabel: genRes.isReal ? 'Mix: nur Allg. DB (0 eig.)' : 'Basis-Eröffnungsbuch',
+      sourceLabel: genRes.isReal
+        ? `Mix: nur Allg. DB (${usedTcLabel} · 0 eig.)`
+        : 'Basis-Eröffnungsbuch',
       isChessComReal: genRes.isReal,
       blendedFromNeighbors: genRes.blended,
       modeUsed: 'weighted_mix',
+      generalTimeClassUsed: genRes.timeClassUsed,
     };
   }
 
@@ -406,6 +461,7 @@ export function getMovesForPosition(
       isChessComReal: true,
       blendedFromNeighbors: userRes.blended,
       modeUsed: 'weighted_mix',
+      generalTimeClassUsed: 'all',
     };
   }
 
@@ -439,10 +495,11 @@ export function getMovesForPosition(
     personalGames: userRes.total,
     generalGames: genRes.total,
     personalWeightPct: weightPct,
-    sourceLabel: `Mix (${weightPct}% eig. · ${userRes.total}+${genRes.total})`,
+    sourceLabel: `Mix (${usedTcLabel} · ${weightPct}% eig. · ${userRes.total}+${genRes.total})`,
     isChessComReal: true,
     blendedFromNeighbors: userRes.blended || genRes.blended,
     modeUsed: 'weighted_mix',
+    generalTimeClassUsed: genRes.timeClassUsed,
   };
 }
 
@@ -482,7 +539,7 @@ export function isBookMove(fenBefore: string, san: string, ply: number): boolean
       if (list?.some((item) => item.m === san)) return true;
     }
   }
-  const bundlePos = chesscomBundle.positions[normFen];
+  const bundlePos = (chesscomBundle.positionsByTimeClass?.all ?? chesscomBundle.positions)?.[normFen];
   if (bundlePos) {
     let total = 0;
     let found = 0;

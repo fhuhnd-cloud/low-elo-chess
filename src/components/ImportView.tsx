@@ -257,6 +257,15 @@ export function ImportView({
             </div>
           </dl>
 
+          {meta.gamesByTimeClass && (
+            <p className="profile-summary__meta">
+              Nach Tempo: Bullet: {(meta.gamesByTimeClass.bullet ?? 0).toLocaleString('de-DE')} ·
+              Blitz: {(meta.gamesByTimeClass.blitz ?? 0).toLocaleString('de-DE')} · Rapid:{' '}
+              {(meta.gamesByTimeClass.rapid ?? 0).toLocaleString('de-DE')} · Daily:{' '}
+              {(meta.gamesByTimeClass.daily ?? 0).toLocaleString('de-DE')}
+            </p>
+          )}
+
           <div className="bucket-chart" aria-label="Verteilung der Chess.com-Partien nach Elo">
             {ELO_BUCKETS.map((b) => {
               const count = meta.gamesByBucket[String(b)] ?? 0;

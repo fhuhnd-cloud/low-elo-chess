@@ -4,7 +4,7 @@ import { getEloBucketForRating } from './openingDatabase';
 import {
   addExtraSampleGames,
   loadUserProfile,
-  mergeIntoGeneralExtraBook,
+  mergeIntoGeneralExtraByTc,
   saveFullUserDataset,
   type UserBookMap,
 } from './indexedDbStore';
@@ -401,7 +401,13 @@ export async function fetchAdditionalChessComSample(
     }
   }
 
-  const book: UserBookMap = {};
+  const bookByTc: UserBookByTimeClass = {
+    all: {},
+    rapid: {},
+    blitz: {},
+    bullet: {},
+    daily: {},
+  };
   let gamesAdded = 0;
   let playersLoaded = 0;
 
@@ -419,6 +425,8 @@ export async function fetchAdditionalChessComSample(
 
       for (const game of games) {
         if (game.rules !== 'chess' || !game.rated || !game.pgn) continue;
+        const tc = game.time_class as TimeClass;
+        if (!TIME_CLASSES.includes(tc)) continue;
         const wr = Number(game.white?.rating);
         const br = Number(game.black?.rating);
         if (!Number.isFinite(wr) || !Number.isFinite(br)) continue;
@@ -434,7 +442,8 @@ export async function fetchAdditionalChessComSample(
           try {
             const mv = chess.move(tokens[ply]);
             if (!mv) break;
-            addBookMove(book, normFen, bucket, mv.san, outcome);
+            addBookMove(bookByTc.all, normFen, bucket, mv.san, outcome);
+            addBookMove(bookByTc[tc], normFen, bucket, mv.san, outcome);
           } catch {
             break;
           }
@@ -447,7 +456,7 @@ export async function fetchAdditionalChessComSample(
   }
 
   if (gamesAdded > 0) {
-    await mergeIntoGeneralExtraBook(book);
+    await mergeIntoGeneralExtraByTc(bookByTc);
     await addExtraSampleGames(gamesAdded);
   }
   return { gamesAdded, playersLoaded };

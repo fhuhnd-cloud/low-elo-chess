@@ -43,7 +43,7 @@ function createEmptyOwnMoves(): UserOwnMovesByTimeClass {
 let memoryUserBookByTc: UserBookByTimeClass = seedBundle.bookByTimeClass ?? createEmptyBookByTimeClass();
 let memoryOwnMovesByTc: UserOwnMovesByTimeClass = seedBundle.userOwnMoves ?? createEmptyOwnMoves();
 let memoryStoredGames: StoredUserGame[] = seedBundle.games ?? [];
-let memoryGeneralExtraBook: UserBookMap = {};
+let memoryGeneralExtraByTc: UserBookByTimeClass = createEmptyBookByTimeClass();
 let memoryProfile: UserChessComProfile | null = seedBundle.profile ?? null;
 let memoryStats: TrainingStats = { ...DEFAULT_STATS };
 let memoryHydrated = false;
@@ -137,7 +137,8 @@ export async function loadUserBook(): Promise<UserBookMap> {
   const storedByTc = await idbGet<UserBookByTimeClass>(STORE_USER_BOOK, 'positionsByTc');
   const storedOwn = await idbGet<UserOwnMovesByTimeClass>(STORE_USER_BOOK, 'ownMovesByTc');
   const storedGames = await idbGet<StoredUserGame[]>(STORE_USER_BOOK, 'storedGames');
-  const storedExtra = await idbGet<UserBookMap>(STORE_USER_BOOK, 'generalExtra');
+  const storedExtraByTc = await idbGet<UserBookByTimeClass>(STORE_USER_BOOK, 'generalExtraByTc');
+  const storedExtraLegacy = await idbGet<UserBookMap>(STORE_USER_BOOK, 'generalExtra');
   const storedProfile = await idbGet<UserChessComProfile | null>(STORE_META, 'chesscomProfile');
 
   if (storedByTc && Object.keys(storedByTc.all ?? {}).length > 0) {
@@ -158,8 +159,10 @@ export async function loadUserBook(): Promise<UserBookMap> {
     memoryStoredGames = seedBundle.games ?? [];
   }
 
-  if (storedExtra) {
-    memoryGeneralExtraBook = storedExtra;
+  if (storedExtraByTc) {
+    memoryGeneralExtraByTc = storedExtraByTc;
+  } else if (storedExtraLegacy && Object.keys(storedExtraLegacy).length > 0) {
+    memoryGeneralExtraByTc = { ...createEmptyBookByTimeClass(), all: storedExtraLegacy };
   }
 
   // Prefer IndexedDB profile only if newer than bundled seed (or different user)
@@ -216,11 +219,24 @@ export async function saveFullUserDataset(params: {
   ]);
 }
 
+export async function mergeIntoGeneralExtraByTc(
+  incoming: UserBookByTimeClass
+): Promise<UserBookByTimeClass> {
+  const next = createEmptyBookByTimeClass();
+  for (const tc of TIME_KEYS) {
+    next[tc] = mergeRawBookMaps(memoryGeneralExtraByTc[tc] ?? {}, incoming[tc] ?? {});
+  }
+  memoryGeneralExtraByTc = next;
+  await idbSet(STORE_USER_BOOK, 'generalExtraByTc', next);
+  return next;
+}
+
 export async function mergeIntoGeneralExtraBook(incoming: UserBookMap): Promise<UserBookMap> {
-  const merged = mergeRawBookMaps(memoryGeneralExtraBook, incoming);
-  memoryGeneralExtraBook = merged;
-  await idbSet(STORE_USER_BOOK, 'generalExtra', merged);
-  return merged;
+  const next = { ...memoryGeneralExtraByTc };
+  next.all = mergeRawBookMaps(memoryGeneralExtraByTc.all ?? {}, incoming);
+  memoryGeneralExtraByTc = next;
+  await idbSet(STORE_USER_BOOK, 'generalExtraByTc', next);
+  return next.all;
 }
 
 // Keep legacy export name working for any callers
@@ -232,13 +248,14 @@ export async function resetToDefaultUmbertoSeed(): Promise<void> {
   memoryUserBookByTc = seedBundle.bookByTimeClass ?? createEmptyBookByTimeClass();
   memoryOwnMovesByTc = seedBundle.userOwnMoves ?? createEmptyOwnMoves();
   memoryStoredGames = seedBundle.games ?? [];
-  memoryGeneralExtraBook = {};
+  memoryGeneralExtraByTc = createEmptyBookByTimeClass();
   memoryProfile = seedBundle.profile ?? null;
   await Promise.all([
     idbSet(STORE_USER_BOOK, 'positionsByTc', null),
     idbSet(STORE_USER_BOOK, 'ownMovesByTc', null),
     idbSet(STORE_USER_BOOK, 'storedGames', null),
     idbSet(STORE_USER_BOOK, 'generalExtra', {}),
+    idbSet(STORE_USER_BOOK, 'generalExtraByTc', null),
     idbSet(STORE_META, 'chesscomProfile', null),
     idbSet(STORE_META, 'extraSampleGames', 0),
   ]);
@@ -320,8 +337,8 @@ export function getMemoryUserOwnMoves(
   return memoryOwnMovesByTc[timeControl] ?? memoryOwnMovesByTc.all ?? {};
 }
 
-export function getMemoryGeneralExtraBook(): UserBookMap {
-  return memoryGeneralExtraBook;
+export function getMemoryGeneralExtraBook(timeControl: TimeControlFilter = 'all'): UserBookMap {
+  return memoryGeneralExtraByTc[timeControl] ?? memoryGeneralExtraByTc.all ?? {};
 }
 
 export function getMemoryStoredGames(): StoredUserGame[] {

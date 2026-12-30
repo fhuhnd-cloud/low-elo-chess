@@ -1,5 +1,7 @@
 import { Chess } from 'chess.js';
+import { getCalibratedBotParams } from '../data/botProfiles';
 import {
+  getEloBucketForRating,
   getMovesForPosition,
   getPersonalMoveStats,
   getPositionNote,
@@ -92,6 +94,9 @@ export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback
         (insights.isCheck && insights.isEarlyQueen))
   );
 
+  const cal = getCalibratedBotParams(params.opponentElo, dbOpts.timeControl ?? 'all');
+  const effectiveEloBucket = getEloBucketForRating(cal.effectiveElo);
+
   const { classification, epBefore, epAfter, epLoss } = classifyMove({
     cpBeforeForMover,
     mateBeforeForMover,
@@ -102,7 +107,7 @@ export function buildMoveFeedback(params: BuildMoveFeedbackParams): MoveFeedback
     isEngineBest,
     isKnownBookMove: isKnownBook,
     ply: params.ply,
-    playerElo: params.opponentElo,
+    playerElo: effectiveEloBucket,
     isSacrifice: insights?.isMaterialSacrifice ?? false,
     prevMoveWasError: params.prevMoveWasError ?? false,
     practicalWinRateAtElo: playedStat?.moverWinRate,
